@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.2.8")
+APP_VERSION = os.environ.get("APP_VERSION", "0.2.9")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -663,6 +663,119 @@ def svg_heatmap(grid, counts, dark=False, label="Ganzes Jahr"):
     return "".join(parts)
 
 
+# ---------------- Verbrauch vs. Temperatur: Streudiagramm ----------------
+def tempcorr_series():
+    """Volle Tage (>=20 h) mit Wetterpaarung: (ymd, kwh, tmean, tmin)."""
+    con = db()
+    rows = con.execute("SELECT ts, delta_wh FROM readings WHERE delta_wh IS NOT NULL AND delta_wh >= 0").fetchall()
+    wx = {ymd: (tmin, tmean) for ymd, tmin, tmean, _ in con.execute("SELECT ymd, tmin, tmean, tmax FROM weather").fetchall()}
+    con.close()
+    by_day, sums = {}, {}
+    for ts, d in rows:
+        dt = datetime.fromtimestamp(ts)
+        by_day.setdefault(dt.date(), set()).add(dt.hour)
+        sums[dt.date()] = sums.get(dt.date(), 0.0) + d / 1000.0
+    out = []
+    for d, hs in sorted(by_day.items()):
+        ymd = d.strftime("%Y-%m-%d")
+        if len(hs) >= 20 and ymd in wx and wx[ymd][1] is not None:
+            out.append((ymd, round(sums[d], 2), wx[ymd][1], wx[ymd][0]))
+    return out
+
+
+def _quadfit(pts):
+    """Kleinst-Quadrate-Parabel y = a x^2 + b x + c. None wenn unterbestimmt."""
+    S = [sum(p[1] ** k for p in pts) for k in range(5)]
+    T = [sum(p[2] * p[1] ** k for p in pts) for k in range(3)]
+    m = [[S[4], S[3], S[2], T[2]], [S[3], S[2], S[1], T[1]], [S[2], S[1], S[0], T[0]]]
+    for i in range(3):  # Gauss mit Spaltenpivot
+        p = max(range(i, 3), key=lambda r: abs(m[r][i]))
+        if abs(m[p][i]) < 1e-12:
+            return None
+        m[i], m[p] = m[p], m[i]
+        for r in range(3):
+            if r != i:
+                f = m[r][i] / m[i][i]
+                for c in range(i, 4):
+                    m[r][c] -= f * m[i][c]
+    return m[0][3] / m[0][0], m[1][3] / m[1][1], m[2][3] / m[2][2]
+
+
+def svg_tempcorr(series, dark=False):
+    """Streudiagramm Tages-kWh gegen Tagesmittel- (dunkel) und Tiefsttemperatur (hell)."""
+    th = theme(dark)
+    W, H = 920, 460
+    ml, mr, mt, mb = 62, 24, 46, 62
+    pw, ph = W - ml - mr, H - mt - mb
+    n = len(series)
+    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" font-family="system-ui,Segoe UI,Arial" font-size="12">']
+    parts.append(f'<rect width="{W}" height="{H}" fill="{th["bg"]}"/>')
+    parts.append(f'<text x="{ml}" y="24" font-size="16" font-weight="600" fill="{th["title"]}">Verbrauch ↔ Außentemperatur (Punkt = voller Tag)</text>')
+    if n < 2:
+        parts.append(f'<text x="{W / 2:.0f}" y="{H / 2:.0f}" text-anchor="middle" fill="{th["sub"]}">Zu wenige volle Tage mit Wetterpaarung – die Ansicht wächst mit den Daten.</text>')
+        parts.append('</svg>')
+        return "".join(parts)
+    xs = [p[2] for p in series] + [p[3] for p in series if p[3] is not None]
+    ys = [p[1] for p in series]
+    xlo, xhi = min(xs) - 1.5, max(xs) + 1.5
+    yhi = max(ys) * 1.15
+    def X(t): return ml + (t - xlo) / (xhi - xlo) * pw
+    def Y(v): return mt + ph - v / yhi * ph
+    # Frostschutzzone < 2 °C
+    if xlo < 2.0:
+        parts.append(f'<rect x="{ml}" y="{mt}" width="{X(2.0) - ml:.1f}" height="{ph}" fill="{th["grid"]}" opacity="0.45"/>')
+        parts.append(f'<line x1="{X(2.0):.1f}" y1="{mt}" x2="{X(2.0):.1f}" y2="{mt + ph}" stroke="{th["sub"]}" stroke-dasharray="4 3"/>')
+        parts.append(f'<text x="{X(2.0) - 6:.1f}" y="{mt + 14}" text-anchor="end" fill="{th["sub"]}" font-size="10">Frostschutzzone &lt; 2 °C</text>')
+    # Achsen
+    for g in range(int(xlo // 5 * 5), int(xhi) + 5, 5):
+        parts.append(f'<line x1="{X(g):.1f}" y1="{mt}" x2="{X(g):.1f}" y2="{mt + ph}" stroke="{th["grid"]}"/>')
+        parts.append(f'<text x="{X(g):.1f}" y="{mt + ph + 16}" text-anchor="middle" fill="{th["txt"]}">{de(g, 0)}°</text>')
+    ystep = 1.0
+    while yhi / ystep > 8:
+        ystep *= 2
+    g = 0.0
+    while g <= yhi:
+        parts.append(f'<line x1="{ml}" y1="{Y(g):.1f}" x2="{ml + pw}" y2="{Y(g):.1f}" stroke="{th["grid"]}"/>')
+        parts.append(f'<text x="{ml - 8}" y="{Y(g) + 4:.1f}" text-anchor="end" fill="{th["txt"]}">{de(g, 0 if ystep >= 1 else 1)}</text>')
+        g += ystep
+    parts.append(f'<line x1="{ml}" y1="{mt + ph}" x2="{ml + pw}" y2="{mt + ph}" stroke="{th["sub"]}"/>')
+    parts.append(f'<line x1="{ml}" y1="{mt}" x2="{ml}" y2="{mt + ph}" stroke="{th["sub"]}"/>')
+    parts.append(f'<text x="{ml + pw / 2:.0f}" y="{H - 14}" text-anchor="middle" fill="{th["sub"]}">Außentemperatur (°C)</text>')
+    parts.append(f'<text x="16" y="{mt + ph / 2:.0f}" fill="{th["sub"]}" transform="rotate(-90 16 {mt + ph / 2:.0f})" text-anchor="middle">Tagesverbrauch (kWh)</text>')
+    # Parabel-Fit an Mitteltemperatur, nur im beobachteten Bereich
+    fit = _quadfit([(p[0], p[2], p[1]) for p in series]) if n >= 5 else None
+    if fit:
+        a, b, c = fit
+        pts = []
+        steps = 60
+        tlo, thi = min(p[2] for p in series), max(p[2] for p in series)
+        for i in range(steps + 1):
+            t = tlo + (thi - tlo) * i / steps
+            v = a * t * t + b * t + c
+            pts.append(f"{X(t):.1f},{Y(max(0.0, v)):.1f}")
+        parts.append(f'<polyline points="{" ".join(pts)}" fill="none" stroke="#e8820c" stroke-width="2.5"/>')
+        if a > 0:
+            vx = -b / (2 * a)
+            if tlo <= vx <= thi:
+                vy = a * vx * vx + b * vx + c
+                parts.append(f'<circle cx="{X(vx):.1f}" cy="{Y(vy):.1f}" r="6" fill="none" stroke="#e8820c" stroke-width="2"/>')
+                parts.append(f'<text x="{X(vx) + 10:.1f}" y="{Y(vy) - 8:.1f}" fill="#e8820c" font-size="11">Minimum bei {de(vx, 1)} °C</text>')
+    # Punkte: Tiefsttemperatur hell, Mitteltemperatur dunkel
+    for ymd, kwh, tmean, tmin in series:
+        if tmin is not None:
+            parts.append(f'<circle cx="{X(tmin):.1f}" cy="{Y(kwh):.1f}" r="3.5" fill="{th["bar2"]}" opacity="0.85"/>')
+        parts.append(f'<circle cx="{X(tmean):.1f}" cy="{Y(kwh):.1f}" r="4.5" fill="{th["bar"]}"/>')
+    leg = f'● = Ø-Temperatur · ○ = Tiefsttemperatur · Kurve = Parabel-Fit (ab 5 Tagen)'
+    if fit:
+        a, b, c = fit
+        def term(v, suf, dec):
+            return f"{'−' if v < 0 else '+'} {de(abs(v), dec)}{suf}"
+        leg += f' · kWh = {de(a, 3)}·T² {term(b, "·T", 2)} {term(c, "", 2)}'
+    parts.append(f'<text x="{ml + pw / 2:.0f}" y="{H - 34}" text-anchor="middle" fill="{th["sub"]}">{n} volle Tage · {leg}</text>')
+    parts.append('</svg>')
+    return "".join(parts)
+
+
 # ---------------- Wettervergleich: Diagramm ----------------
 def weather_series(days=90):
     """Letzte N Wettertage: Tagesmittel-Temperatur + Tages-kWh (Balken nur, wo
@@ -1050,6 +1163,7 @@ PAGE = """<!doctype html>
     <option value="power">Leistung (24 h)</option>
     <option value="heatmap">Heatmap (Woche × Stunde)</option>
     <option value="weather">Wettervergleich (Tag)</option>
+    <option value="tempcorr">Verbrauch ↔ Temperatur</option>
    </select>
    <label for="hm" id="hml" style="display:none"><b>Heatmap:</b></label>
    <select id="hm" onchange="load()" style="display:none">
@@ -1245,6 +1359,9 @@ class Handler(BaseHTTPRequestHandler):
                     grid, counts = heatmap_series(ym)
                     lbl = "Ganzes Jahr" if ym == "all" else (ym[5:7] + "." + ym[:4])
                     self._send(200, "image/svg+xml; charset=utf-8", svg_heatmap(grid, counts, dark, lbl))
+                    return
+                if p == "tempcorr":
+                    self._send(200, "image/svg+xml; charset=utf-8", svg_tempcorr(tempcorr_series(), dark))
                     return
                 if p == "weather":
                     self._send(200, "image/svg+xml; charset=utf-8", svg_weather(weather_series(), dark))
