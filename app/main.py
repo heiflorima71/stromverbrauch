@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.2.7")
+APP_VERSION = os.environ.get("APP_VERSION", "0.2.8")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -272,7 +272,9 @@ def monthly_backfill_once():
     """Liest den 24-Monats-Speicher und schreibt ihn in die DB.
     Zyklus-Regel: im geraden Jahr = (gerade=tz. Jahr, ungerade=Vorjahr),
     im ungeraden Jahr = (ungerade=tz. Jahr, gerade=Vorjahr).
-    Der laufende Monat wird uebersprungen (laeuft live weiter)."""
+    Der laufende Monat wird ebenfalls importiert: das Geraet zaehlt ihn
+    live, und er enthaelt damit auch die Zeit vor dem App-Start.
+    Kuenftige Slots (rollierendes 24-Monatsfenster) werden uebersprungen."""
     y = datetime.now().year
     if y % 2 == 0:
         even_year, odd_year = y, y - 1
@@ -289,7 +291,7 @@ def monthly_backfill_once():
     for m in range(12):
         for year, wh in ((even_year, ev[m]), (odd_year, od[m])):
             ym = f"{year}-{m + 1:02d}"
-            if wh and wh > 0 and ym != cur_ym and ym <= cur_ym:
+            if wh and wh > 0 and ym <= cur_ym:
                 con.execute(
                     "INSERT INTO monthly_wh(ym, wh, source, updated) VALUES(?,?,?,?) "
                     "ON CONFLICT(ym) DO UPDATE SET wh=excluded.wh, source=excluded.source, updated=excluded.updated",
