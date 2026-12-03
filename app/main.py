@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.1")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.2")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -55,7 +55,8 @@ NIGHT_POWER_LIMIT_W = float(os.environ.get("NIGHT_POWER_LIMIT_W", "0"))  # 0 = a
 NIGHT_START_HOUR = int(os.environ.get("NIGHT_START_HOUR", "2"))
 NIGHT_END_HOUR = int(os.environ.get("NIGHT_END_HOUR", "5"))
 # Wettervergleich (Open-Meteo, nur ausgehender GET mit Koordinaten; 0/0 = deaktiviert)
-EV_MIN_KW = float(os.environ.get("EV_MIN_KW", "2.5"))
+EV_MIN_KW = float(os.environ.get("EV_MIN_KW", "3.2"))
+EV_MIN_A = float(os.environ.get("EV_MIN_A", "14"))
 EV_MIN_MIN = int(os.environ.get("EV_MIN_MIN", "30"))
 EV_MAX_GAP = int(os.environ.get("EV_MAX_GAP", "10"))
 WX_LAT = float(os.environ.get("WX_LAT", "0"))
@@ -339,20 +340,20 @@ def detect_ev_sessions():
     runs, cur = [], None
     for ts, p, i1, i2, i3 in rows:
         amps = [a for a in (i1, i2, i3) if a is not None]
-        hot = p >= EV_MIN_KW * 1000 and (max(amps) if amps else 0) >= 10
+        hot = p >= EV_MIN_KW * 1000 and (max(amps) if amps else 0) >= EV_MIN_A
         if hot:
             if cur and ts - cur["ts_end"] <= EV_MAX_GAP * 60:
                 cur["ts_end"] = ts
                 cur["ps"].append(p)
                 cur["kwh"] += p / 60000.0
                 cur["maxa"] = max(cur["maxa"], max(amps))
-                cur["phases"] = max(cur["phases"], sum(1 for a in amps if a >= 10))
+                cur["phases"] = max(cur["phases"], sum(1 for a in amps if a >= EV_MIN_A))
             else:
                 if cur:
                     runs.append(cur)
                 cur = {"ts_start": ts, "ts_end": ts, "ps": [p], "kwh": p / 60000.0,
                        "maxa": max(amps) if amps else 0.0,
-                       "phases": sum(1 for a in amps if a >= 10)}
+                       "phases": sum(1 for a in amps if a >= EV_MIN_A)}
     if cur:
         runs.append(cur)
     keep = []
@@ -1273,6 +1274,10 @@ PAGE = """<!doctype html>
  .card .v{font-size:22px;font-weight:700}
  .card .eu{font-size:12px;color:var(--eu);margin-top:2px}
  .card .evsub{font-size:12px;color:#8e44ad;margin-top:2px}
+ .evbulk{margin:8px 0}
+ .evbtn{font-size:16px;padding:10px 16px;margin:4px 8px 4px 0;border-radius:8px;border:1px solid var(--sel-bd);background:var(--sel-bg);color:var(--fg);min-height:44px;min-width:44px}
+ .evbtn.ok{color:var(--ok)} .evbtn.bad{color:var(--bad)}
+ table.ev button{font-size:16px;padding:10px 16px;min-height:44px;min-width:48px;border-radius:8px;border:1px solid var(--sel-bd);background:var(--sel-bg);color:var(--fg)}
  .card .l{font-size:12px;color:var(--muted)}
  .panel{background:var(--card);border-radius:10px;padding:16px;box-shadow:var(--sh)}
  select{font-size:15px;padding:6px 10px;border-radius:8px;border:1px solid var(--sel-bd);background:var(--sel-bg);color:var(--sel-fg)}
@@ -1331,7 +1336,11 @@ PAGE = """<!doctype html>
   <div class="status" id="status"></div>
  </div>
  <div class="panel" id="evpanel" style="display:none;margin-top:16px">
-  <b>E-Auto-Ladevorgänge</b> <span class="status">Automatik: flache Leistung ≥ 2,5 kW über ≥ 30 min mit hohen Phasenströmen · bitte kurz bestätigen ✓ oder verwerfen ✗</span>
+  <b>E-Auto-Ladevorgänge</b> <span class="status">Automatik: flache Leistung ≥ 3,2 kW über ≥ 30 min mit ≥ 14 A Phasenstrom · Gewächshausheizung (2,8 kW) liegt bewusst darunter</span>
+  <div class="evbulk">
+   <button class="evbtn ok" data-act="confirm_all">✓ Alle bestätigen</button>
+   <button class="evbtn bad" data-act="reject_all">✗ Alle verwerfen</button>
+  </div>
   <table class="ev" id="evtab"></table>
  </div>
  <div class="panel" style="margin-top:16px">
@@ -1481,6 +1490,14 @@ document.getElementById('evtab').addEventListener('click',function(ev){
   var t=ev.target;
   if(t.dataset&&t.dataset.act){evAct(parseInt(t.dataset.id,10),t.dataset.act);}
 });
+document.querySelector('.evbulk').addEventListener('click',function(ev){
+  var t=ev.target;
+  if(t.dataset&&t.dataset.act){evBulk(t.dataset.act);}
+});
+function evBulk(action){
+  fetch('/ev',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({all:true,action:action})})
+   .then(function(){loadEv();load();});
+}
 document.getElementById('theme').value=themePref();
 load(); loadQuality();
 var mmdark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)');
@@ -1510,12 +1527,16 @@ class Handler(BaseHTTPRequestHandler):
                 ln = int(self.headers.get("Content-Length", 0))
                 data = json.loads(self.rfile.read(ln) or b"{}")
                 sid, act = int(data.get("id", 0)), data.get("action", "")
-                st = {"confirm": "confirmed", "reject": "rejected"}.get(act)
+                st = {"confirm": "confirmed", "reject": "rejected",
+                      "confirm_all": "confirmed", "reject_all": "rejected"}.get(act)
                 if not st:
                     self._send(400, "application/json", '{"error":"bad action"}')
                     return
                 con = db()
-                con.execute("UPDATE ev_sessions SET status=? WHERE id=?", (st, sid))
+                if data.get("all"):
+                    con.execute("UPDATE ev_sessions SET status=? WHERE status='auto'", (st,))
+                else:
+                    con.execute("UPDATE ev_sessions SET status=? WHERE id=?", (st, sid))
                 con.commit()
                 con.close()
                 self._send(200, "application/json", '{"ok":true}')
