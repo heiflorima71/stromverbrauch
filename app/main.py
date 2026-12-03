@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.8")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.9")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -405,7 +405,9 @@ def detect_ev_sessions():
         night = start_dt.hour >= 20 or start_dt.hour < 7
         edges = sum(1 for i in range(1, len(r["ps"])) if abs(r["ps"][i] - r["ps"][i - 1]) > 800)
         # Klassifikation
-        if net_kw >= 8.0 and r["phases"] >= 2 and jump >= 1.5:
+        if start_dt.hour >= 23 or start_dt.hour < 6:
+            kind = "night"   # Familie schlaeft: 23-6 Uhr startet kein Ladevorgang
+        elif net_kw >= 8.0 and r["phases"] >= 2 and jump >= 1.5:
             kind = "ev"
         elif net_kw >= 3.2 and r["phases"] == 1 and r["maxa"] >= 15 and jump >= 1.5 and edges <= 3:
             kind = "ev"
@@ -418,8 +420,8 @@ def detect_ev_sessions():
             if abs(k - r["ts_start"]) <= 90:
                 st = v
                 break
-        if kind == "heater" and st == "auto":
-            st = "rejected"   # Heizung ist Hauslast, kein Ladevorgang
+        if kind in ("heater", "night") and st == "auto":
+            st = "rejected"   # Hauslast/Nachtlast, kein Ladevorgang
         meds = [_med(x) for x in r["a"]]
         pidx = meds.index(max(meds)) + 1 if max(meds) >= 5 else 0
         con.execute("INSERT INTO ev_sessions(ts_start,ts_end,kwh,avg_kw,max_a,phases,status,kind,jump_kw,phase_idx) VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -1563,7 +1565,7 @@ function loadEv(){
     document.getElementById('evtab').innerHTML='<tr><th>Start</th><th>Ende</th><th>kWh</th><th>Ø kW</th><th>Phase(n)</th><th>Art</th><th>Status</th><th></th></tr>'+
       rows.map(function(e){
         var st=e.status==='confirmed'?'<span class="ok">bestätigt</span>':(e.status==='rejected'?'verworfen':'<span class="bad">offen</span>');
-        var kind=e.kind==='ev'?'E-Auto':(e.kind==='heater'?'Heizung':'?');
+        var kind=e.kind==='ev'?'E-Auto':(e.kind==='heater'?'Heizung':(e.kind==='night'?'Nachtlast':'?'));
         var btn=e.status==='auto'?'<button data-id="'+e.id+'" data-act="confirm">✓</button> <button data-id="'+e.id+'" data-act="reject">✗</button>':'';
         return '<tr><td>'+e.start+'</td><td>'+e.end+'</td><td>'+fmtDe2(e.kwh)+'</td><td>'+fmtDe2(e.kw)+'</td><td>'+(e.phases>=2?e.phases+'ph':e.phase)+'</td><td>'+kind+'</td><td>'+st+'</td><td>'+btn+'</td></tr>';
       }).join('');
@@ -1634,7 +1636,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 con = db()
                 if data.get("all"):
-                    con.execute("UPDATE ev_sessions SET status=? WHERE status='auto' AND kind != 'heater'", (st,))
+                    con.execute("UPDATE ev_sessions SET status=? WHERE status='auto' AND kind NOT IN ('heater','night')", (st,))
                 else:
                     con.execute("UPDATE ev_sessions SET status=? WHERE id=?", (st, sid))
                 con.commit()
@@ -1694,7 +1696,7 @@ class Handler(BaseHTTPRequestHandler):
                 con = db()
                 rows = con.execute(
                     "SELECT id, ts_start, ts_end, kwh, avg_kw, phases, status, kind, phase_idx FROM ev_sessions "
-                    "WHERE ts_end >= ? AND NOT (status='rejected' AND kind='heater') ORDER BY ts_start DESC",
+                    "WHERE ts_end >= ? AND NOT (status='rejected' AND kind IN ('heater','night')) ORDER BY ts_start DESC",
                     (time.time() - 14 * 86400,)).fetchall()
                 con.close()
                 self._send(200, "application/json", json.dumps([
