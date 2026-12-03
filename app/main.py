@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.2")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.3")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -367,6 +367,20 @@ def detect_ev_sessions():
             continue
         r["avg_kw"] = m / 1000.0
         keep.append(r)
+    # Grundlast-Basis je betroffenem Tag (Median der Minutenleistung):
+    # E-Auto-kWh = Leistung UEBER der Grundlast, der Rest bleibt beim Haus.
+    day_ps = {}
+    for ts, p, _i1, _i2, _i3 in rows:
+        day_ps.setdefault(datetime.fromtimestamp(ts).strftime("%Y-%m-%d"), []).append(p)
+    def median(v):
+        v = sorted(v)
+        n = len(v)
+        return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2.0
+    for r in keep:
+        day = datetime.fromtimestamp(r["ts_start"]).strftime("%Y-%m-%d")
+        base = median(day_ps.get(day, [0.0]))
+        r["kwh"] = sum(max(0.0, x - base) for x in r["ps"]) / 60000.0
+        r["base_kw"] = base / 1000.0
     old = {round(s[0]): s[1] for s in con.execute("SELECT ts_start, status FROM ev_sessions").fetchall()}
     con.execute("DELETE FROM ev_sessions")
     for r in keep:
