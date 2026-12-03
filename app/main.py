@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.10")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.11")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -324,6 +324,49 @@ def monthly_backfill_once():
     con.close()
     print(f"{datetime.now().isoformat(timespec='seconds')} monthly backfill: {n} Monate importiert ({src}, Jahre {even_year}/{odd_year})", flush=True)
     set_meta("monthly_backfill_at", str(int(now)))
+
+
+def backup_once():
+    """Konsistente DB-Kopie (SQLite-Backup-API) nach DATA_DIR/backups, 14 Generationen."""
+    import sqlite3 as s3
+    bdir = os.path.join(DATA_DIR, "backups")
+    os.makedirs(bdir, exist_ok=True)
+    dst_path = os.path.join(bdir, f"energy-{datetime.now().strftime('%Y-%m-%d')}.db")
+    src = db()
+    dst = s3.connect(dst_path)
+    src.backup(dst)
+    dst.close()
+    src.close()
+    files = sorted(f for f in os.listdir(bdir) if f.startswith("energy-") and f.endswith(".db"))
+    for old in files[:-14]:
+        os.remove(os.path.join(bdir, old))
+    set_meta("backup_at", str(int(time.time())))
+    print(f"{datetime.now().isoformat(timespec='seconds')} db backup: {dst_path} ({os.path.getsize(dst_path)//1024} KB, {min(14, len(files))} Generationen)", flush=True)
+
+
+def retention_once():
+    """Ausmisten: Roh-Minutendaten 400 Tage (Jahresvergleich+Heatmap+EV-Fenster),
+    Monatsarchive/Wetter bleiben (klein). Vor dem Loeschen immer Backup."""
+    cutoff = time.time() - 400 * 86400
+    con = db()
+    n = 0
+    for tab, col in (("readings", "ts"), ("quality", "ts"), ("events", "ts_start")):
+        cur = con.execute(f"DELETE FROM {tab} WHERE {col} < ?", (cutoff,))
+        n += cur.rowcount if cur.rowcount > 0 else 0
+    con.commit()
+    con.close()
+    if n:
+        print(f"{datetime.now().isoformat(timespec='seconds')} retention: {n} Roh-Daetze >400 Tage geloescht", flush=True)
+
+
+def backup_loop():
+    while True:
+        try:
+            backup_once()
+            retention_once()
+        except Exception as e:
+            print(f"{datetime.now().isoformat(timespec='seconds')} backup FEHLER: {type(e).__name__}: {e}", flush=True)
+        time.sleep(24 * 3600)
 
 
 def monthly_backfill_loop():
@@ -1421,6 +1464,7 @@ PAGE = """<!doctype html>
  <div class="panel" id="evpanel" style="display:none;margin-top:16px">
   <b>E-Auto-Ladevorgänge</b> <span class="status">Automatik: flache Leistung ≥ 3,2 kW über ≥ 30 min mit ≥ 14 A Phasenstrom · Gewächshausheizung (2,8 kW) liegt bewusst darunter</span>
   <div class="status" id="evlegend"></div>
+  <div class="status" id="evstats"></div>
   <div class="evbulk">
    <button class="evbtn ok" data-act="confirm_all">✓ Alle bestätigen</button>
    <button class="evbtn bad" data-act="reject_all">✗ Alle verwerfen</button>
@@ -1553,7 +1597,7 @@ function initYears(){
     if(ys.length) sel.value=ys[ys.length-1];
   });
 }
-initYears(); initHm(); applyTheme(); loadEv();
+initYears(); initHm(); applyTheme(); loadEv(); loadEvStats();
 function loadEv(){
   fetch('/api/ev').then(r=>r.json()).then(rows=>{
     var p=document.getElementById('evpanel');
@@ -1573,13 +1617,25 @@ function loadEv(){
       }).join('');
   });
 }
+function loadEvStats(){
+  fetch('/api/evstats').then(r=>r.json()).then(rows=>{
+    var names={ev:'E-Auto',heater:'Heizung',night:'Nachtlast',unknown:'?'};
+    var byKind={};
+    rows.forEach(function(r){byKind[r.kind]=byKind[r.kind]||{};byKind[r.kind][r.status]=r.n;});
+    var parts=Object.keys(names).filter(function(k){return byKind[k];}).map(function(k){
+      var b=byKind[k];
+      return names[k]+' ✓'+(b.confirmed||0)+' ✗'+(b.rejected||0)+(b.auto?(' offen:'+b.auto):'');
+    });
+    document.getElementById('evstats').textContent = parts.length?('Bewertungen (30 T): '+parts.join(' · ')):'';
+  });
+}
 function getMetaPump(){
   fetch('/api/pumpphase').then(r=>r.json()).then(d=>{document.getElementById('evlegend').dataset.pump=d.pump;});
   return document.getElementById('evlegend').dataset.pump||'?';
 }
 function evAct(id,action){
   fetch('/ev',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id,action:action})})
-   .then(function(){loadEv();load();});
+   .then(function(){loadEv();loadEvStats();load();});
 }
 document.getElementById('evtab').addEventListener('click',function(ev){
   var t=ev.target;
@@ -1592,13 +1648,13 @@ document.querySelector('.evbulk').addEventListener('click',function(ev){
 function evBulk(action){
   if(action==='reset_all'&&!confirm('Alle Sessions und Status zurücksetzen? Die Liste wird neu aufgebaut (alles "offen").'))return;
   fetch('/ev',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({all:true,action:action})})
-   .then(function(){loadEv();load();});
+   .then(function(){loadEv();loadEvStats();load();});
 }
 document.getElementById('theme').value=themePref();
 load(); loadQuality();
 var mmdark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)');
 if(mmdark&&mmdark.addEventListener){mmdark.addEventListener('change',function(){if(themePref()==='auto')load();});}
-setInterval(()=>{load(); initYears(); initHm(); loadQuality(); loadEv();},60000);
+setInterval(()=>{load(); initYears(); initHm(); loadQuality(); loadEv(); loadEvStats();},60000);
 </script></body></html>"""
 
 
@@ -1691,6 +1747,14 @@ class Handler(BaseHTTPRequestHandler):
                                      cards.get("prev_values") if p == "month" else None,
                                      cards.get("prev_year") if p == "month" else None,
                                      dark, cards.get("ev_series")))
+            elif u.path == "/api/evstats":
+                con = db()
+                rows = con.execute(
+                    "SELECT kind, status, COUNT(*) FROM ev_sessions WHERE ts_end >= ? GROUP BY kind, status",
+                    (time.time() - 30 * 86400,)).fetchall()
+                con.close()
+                self._send(200, "application/json", json.dumps(
+                    [{"kind": k, "status": s, "n": n} for k, s, n in rows]))
             elif u.path == "/api/pumpphase":
                 raw = get_meta("pump_phase", "")
                 self._send(200, "application/json", json.dumps({"pump": raw.split(":")[0] if raw else "?"}))
@@ -1759,6 +1823,7 @@ def main():
         print(f"device extremes FEHLER: {e}", flush=True)
     threading.Thread(target=collector_loop, daemon=True).start()
     threading.Thread(target=monthly_backfill_loop, daemon=True).start()
+    threading.Thread(target=backup_loop, daemon=True).start()
     threading.Thread(target=weather_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", LISTEN_PORT), Handler)
     print(f"Stromverbrauch-App: Port {LISTEN_PORT}, Modbus {MODBUS_HOST}:{MODBUS_PORT} Unit {MODBUS_UNIT}, Poll {POLL_SECONDS}s, DB {DB_PATH}", flush=True)
