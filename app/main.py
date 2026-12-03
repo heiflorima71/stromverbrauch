@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.16")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.17")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -1777,6 +1777,44 @@ class Handler(BaseHTTPRequestHandler):
                                      cards.get("prev_values") if p == "month" else None,
                                      cards.get("prev_year") if p == "month" else None,
                                      dark, cards.get("ev_series")))
+            elif u.path == "/api/day":
+                import urllib.parse as up
+                from datetime import timedelta
+                qs = up.parse_qs(u.query or {})
+                ymd = (qs.get("ymd") or [""])[0]
+                try:
+                    d0 = datetime.strptime(ymd, "%Y-%m-%d")
+                except ValueError:
+                    self._send(400, "application/json", '{"error":"ymd=YYYY-MM-DD noetig"}')
+                    return
+                a, b = d0.timestamp(), (d0 + timedelta(days=1)).timestamp()
+                con = db()
+                rows = con.execute(
+                    "SELECT ts, p, i1, i2, i3 FROM quality WHERE ts >= ? AND ts < ? AND p IS NOT NULL ORDER BY ts",
+                    (a, b)).fetchall()
+                sess = con.execute(
+                    "SELECT ts_start, ts_end, kwh, avg_kw, kind, status FROM ev_sessions WHERE ts_end >= ? AND ts_start < ?",
+                    (a, b)).fetchall()
+                con.close()
+                # 10-Minuten-Mittel: P kW + Phasenstroeme
+                out = []
+                for ts, p, i1, i2, i3 in rows:
+                    key = int(ts // 600)
+                    if not out or out[-1][0] != key:
+                        out.append([key, [], [], [], []])
+                    out[-1][1].append(p); out[-1][2].append(i1); out[-1][3].append(i2); out[-1][4].append(i3)
+                series = [[datetime.fromtimestamp(k * 600).strftime("%H:%M"),
+                           round(sum(v1) / len(v1) / 1000, 2),
+                           round(max(x for x in v2 if x is not None), 1) if any(v2) else None,
+                           round(max(x for x in v3 if x is not None), 1) if any(v3) else None,
+                           round(max(x for x in v4 if x is not None), 1) if any(v4) else None]
+                          for k, v1, v2, v3, v4 in out]
+                self._send(200, "application/json", json.dumps({
+                    "ymd": ymd, "minuten": len(rows),
+                    "sessions": [[datetime.fromtimestamp(s).strftime("%H:%M"),
+                                  datetime.fromtimestamp(e).strftime("%H:%M"), k, kw, kd, st]
+                                 for s, e, k, kw, kd, st in sess],
+                    "p_kw_i1_i2_i3": series}))
             elif u.path == "/api/evstats":
                 con = db()
                 rows = con.execute(
