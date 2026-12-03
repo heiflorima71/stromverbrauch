@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.3")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.4")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -185,6 +185,11 @@ def init_db():
         );
         """
     )
+    for col in ("kind TEXT DEFAULT 'unknown'", "jump_kw REAL DEFAULT 0"):
+        try:
+            con.execute(f"ALTER TABLE ev_sessions ADD COLUMN {col}")
+        except sqlite3.OperationalError:
+            pass
     con.commit()
     con.close()
 
@@ -383,15 +388,36 @@ def detect_ev_sessions():
         r["base_kw"] = base / 1000.0
     old = {round(s[0]): s[1] for s in con.execute("SELECT ts_start, status FROM ev_sessions").fetchall()}
     con.execute("DELETE FROM ev_sessions")
+    wxmin = {ymd: tmin for ymd, tmin in con.execute("SELECT ymd, tmin FROM weather").fetchall()}
     for r in keep:
+        # Sprunghoehe: Median der ersten 5 Minuten gegen die 10 Minuten vorher
+        pre = [p for ts, p, *_ in rows if r["ts_start"] - 600 <= ts < r["ts_start"]]
+        jump = (sorted(r["ps"][:5])[len(r["ps"][:5]) // 2] - (sorted(pre)[len(pre) // 2] if pre else r.get("base_kw", 0) * 1000)) / 1000.0
+        net_kw = r["avg_kw"] - r.get("base_kw", 0.0)
+        start_dt = datetime.fromtimestamp(r["ts_start"])
+        ymd = start_dt.strftime("%Y-%m-%d")
+        tmin_d = wxmin.get(ymd)
+        night = start_dt.hour >= 20 or start_dt.hour < 7
+        edges = sum(1 for i in range(1, len(r["ps"])) if abs(r["ps"][i] - r["ps"][i - 1]) > 800)
+        # Klassifikation
+        if net_kw >= 8.0 and r["phases"] >= 2 and jump >= 1.5:
+            kind = "ev"
+        elif net_kw >= 3.2 and r["phases"] == 1 and r["maxa"] >= 14 and jump >= 1.5:
+            kind = "ev"
+        elif 2.2 <= net_kw < 3.2 and r["phases"] == 1 and r["maxa"] < 14 and night and tmin_d is not None and tmin_d <= 3.0:
+            kind = "heater"
+        else:
+            kind = "unknown"
         st = "auto"
         for k, v in old.items():
             if abs(k - r["ts_start"]) <= 90:
                 st = v
                 break
-        con.execute("INSERT INTO ev_sessions(ts_start,ts_end,kwh,avg_kw,max_a,phases,status) VALUES(?,?,?,?,?,?,?)",
+        if kind == "heater" and st == "auto":
+            st = "rejected"   # Heizung ist Hauslast, kein Ladevorgang
+        con.execute("INSERT INTO ev_sessions(ts_start,ts_end,kwh,avg_kw,max_a,phases,status,kind,jump_kw) VALUES(?,?,?,?,?,?,?,?,?)",
                     (r["ts_start"], r["ts_end"], round(r["kwh"], 2), round(r["avg_kw"], 2),
-                     round(r["maxa"], 1), r["phases"], st))
+                     round(r["maxa"], 1), r["phases"], st, kind, round(jump, 2)))
     con.commit()
     con.close()
 
@@ -1488,11 +1514,12 @@ function loadEv(){
     var p=document.getElementById('evpanel');
     if(!rows.length){p.style.display='none';return;}
     p.style.display='block';
-    document.getElementById('evtab').innerHTML='<tr><th>Start</th><th>Ende</th><th>kWh</th><th>Ø kW</th><th>Phasen</th><th>Status</th><th></th></tr>'+
+    document.getElementById('evtab').innerHTML='<tr><th>Start</th><th>Ende</th><th>kWh</th><th>Ø kW</th><th>Phasen</th><th>Art</th><th>Status</th><th></th></tr>'+
       rows.map(function(e){
         var st=e.status==='confirmed'?'<span class="ok">bestätigt</span>':(e.status==='rejected'?'verworfen':'<span class="bad">offen</span>');
+        var kind=e.kind==='ev'?'E-Auto':(e.kind==='heater'?'Heizung':'?');
         var btn=e.status==='auto'?'<button data-id="'+e.id+'" data-act="confirm">✓</button> <button data-id="'+e.id+'" data-act="reject">✗</button>':'';
-        return '<tr><td>'+e.start+'</td><td>'+e.end+'</td><td>'+fmtDe2(e.kwh)+'</td><td>'+fmtDe2(e.kw)+'</td><td>'+e.phases+'</td><td>'+st+'</td><td>'+btn+'</td></tr>';
+        return '<tr><td>'+e.start+'</td><td>'+e.end+'</td><td>'+fmtDe2(e.kwh)+'</td><td>'+fmtDe2(e.kw)+'</td><td>'+e.phases+'</td><td>'+kind+'</td><td>'+st+'</td><td>'+btn+'</td></tr>';
       }).join('');
   });
 }
@@ -1548,7 +1575,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 con = db()
                 if data.get("all"):
-                    con.execute("UPDATE ev_sessions SET status=? WHERE status='auto'", (st,))
+                    con.execute("UPDATE ev_sessions SET status=? WHERE status='auto' AND kind != 'heater'", (st,))
                 else:
                     con.execute("UPDATE ev_sessions SET status=? WHERE id=?", (st, sid))
                 con.commit()
@@ -1604,14 +1631,15 @@ class Handler(BaseHTTPRequestHandler):
             elif u.path == "/api/ev":
                 con = db()
                 rows = con.execute(
-                    "SELECT id, ts_start, ts_end, kwh, avg_kw, phases, status FROM ev_sessions "
-                    "WHERE ts_end >= ? ORDER BY ts_start DESC", (time.time() - 14 * 86400,)).fetchall()
+                    "SELECT id, ts_start, ts_end, kwh, avg_kw, phases, status, kind FROM ev_sessions "
+                    "WHERE ts_end >= ? AND NOT (status='rejected' AND kind='heater') ORDER BY ts_start DESC",
+                    (time.time() - 14 * 86400,)).fetchall()
                 con.close()
                 self._send(200, "application/json", json.dumps([
                     {"id": r[0],
                      "start": datetime.fromtimestamp(r[1]).strftime("%d.%m. %H:%M"),
                      "end": datetime.fromtimestamp(r[2]).strftime("%H:%M"),
-                     "kwh": r[3], "kw": r[4], "phases": r[5], "status": r[6]} for r in rows]))
+                     "kwh": r[3], "kw": r[4], "phases": r[5], "status": r[6], "kind": r[7]} for r in rows]))
             elif u.path == "/api/heatmapmonths":
                 self._send(200, "application/json", json.dumps(heatmap_months()))
             elif u.path == "/api/years":
