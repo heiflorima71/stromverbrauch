@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.11")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.12")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -1762,8 +1762,9 @@ class Handler(BaseHTTPRequestHandler):
                 con = db()
                 rows = con.execute(
                     "SELECT id, ts_start, ts_end, kwh, avg_kw, phases, status, kind, phase_idx FROM ev_sessions "
-                    "WHERE ts_end >= ? AND NOT (status='rejected' AND kind IN ('heater','night')) ORDER BY ts_start DESC",
-                    (time.time() - 14 * 86400,)).fetchall()
+                    "WHERE ts_end >= ? AND NOT (status='rejected' AND kind IN ('heater','night')) "
+                    "AND NOT (status IN ('confirmed','rejected') AND ts_end < ?) ORDER BY ts_start DESC",
+                    (time.time() - 14 * 86400, time.time() - 3 * 86400)).fetchall()
                 con.close()
                 self._send(200, "application/json", json.dumps([
                     {"id": r[0],
