@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.9")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.10")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -57,6 +57,8 @@ NIGHT_END_HOUR = int(os.environ.get("NIGHT_END_HOUR", "5"))
 # Wettervergleich (Open-Meteo, nur ausgehender GET mit Koordinaten; 0/0 = deaktiviert)
 EV_MIN_KW = float(os.environ.get("EV_MIN_KW", "3.4"))
 EV_MIN_A = float(os.environ.get("EV_MIN_A", "14"))
+# Nachtlast-Regel gilt nur fuer die bestehende Datenbasis (Nutzerangaben), nicht unbegrenzt.
+EV_NIGHT_RULE_UNTIL = datetime(2026, 12, 4)
 EV_MIN_MIN = int(os.environ.get("EV_MIN_MIN", "30"))
 EV_MAX_GAP = int(os.environ.get("EV_MAX_GAP", "10"))
 WX_LAT = float(os.environ.get("WX_LAT", "0"))
@@ -405,8 +407,8 @@ def detect_ev_sessions():
         night = start_dt.hour >= 20 or start_dt.hour < 7
         edges = sum(1 for i in range(1, len(r["ps"])) if abs(r["ps"][i] - r["ps"][i - 1]) > 800)
         # Klassifikation
-        if start_dt.hour >= 23 or start_dt.hour < 6:
-            kind = "night"   # Familie schlaeft: 23-6 Uhr startet kein Ladevorgang
+        if (start_dt.hour >= 23 or start_dt.hour < 6) and start_dt < EV_NIGHT_RULE_UNTIL:
+            kind = "night"   # Datenbasis: vor dem Stichtag startet nachts kein Lader (Familie schlaeft)
         elif net_kw >= 8.0 and r["phases"] >= 2 and jump >= 1.5:
             kind = "ev"
         elif net_kw >= 3.2 and r["phases"] == 1 and r["maxa"] >= 15 and jump >= 1.5 and edges <= 3:
