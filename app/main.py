@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.13")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.14")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -187,7 +187,7 @@ def init_db():
         );
         """
     )
-    for col in ("kind TEXT DEFAULT 'unknown'", "jump_kw REAL DEFAULT 0", "phase_idx INTEGER DEFAULT 0", "judged_at REAL"):
+    for col in ("kind TEXT DEFAULT 'unknown'", "jump_kw REAL DEFAULT 0", "phase_idx INTEGER DEFAULT 0", "judged_at REAL", "base_kw REAL"):
         try:
             con.execute(f"ALTER TABLE ev_sessions ADD COLUMN {col}")
         except sqlite3.OperationalError:
@@ -469,9 +469,9 @@ def detect_ev_sessions():
             st = "rejected"   # Hauslast/Nachtlast, kein Ladevorgang
         meds = [_med(x) for x in r["a"]]
         pidx = meds.index(max(meds)) + 1 if max(meds) >= 5 else 0
-        con.execute("INSERT INTO ev_sessions(ts_start,ts_end,kwh,avg_kw,max_a,phases,status,kind,jump_kw,phase_idx) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        con.execute("INSERT INTO ev_sessions(ts_start,ts_end,kwh,avg_kw,max_a,phases,status,kind,jump_kw,phase_idx,base_kw) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     (r["ts_start"], r["ts_end"], round(r["kwh"], 2), round(r["avg_kw"], 2),
-                     round(r["maxa"], 1), r["phases"], st, kind, round(jump, 2), pidx))
+                     round(r["maxa"], 1), r["phases"], st, kind, round(jump, 2), pidx, round(r.get("base_kw", 0.0), 3)))
     # Pumpen-Phasen-Erkennung: flache 0,6-1,6 kW-Nachtlaeufe, Phase mit dem Strom
     pump_counts = {}
     runs2, cur2 = [], None
@@ -813,14 +813,17 @@ def heatmap_series(ym="all"):
     con = db()
     rows = con.execute("SELECT ts, delta_wh FROM readings WHERE delta_wh IS NOT NULL AND delta_wh >= 0").fetchall()
     con.close()
-    evm = ev_minute_set()
+    evm = ev_base_map()
     sums, cnts = {}, {}
     by_day = _full_days_by_hour(rows)
     days = [d for d, hs in by_day.items() if len(hs) >= 20 and (ym == "all" or d.strftime("%Y-%m") == ym)]
     dsel = set(days)
     for ts, d in rows:
         dt = datetime.fromtimestamp(ts)
-        if dt.date() in dsel and int(ts // 60) not in evm:
+        if dt.date() in dsel:
+            base = evm.get(int(ts // 60))
+            if base:  # Ladezeit: Hausanteil = Verbrauch minus Ladeleistung ueber Grundlast
+                d = max(0.0, d - base * 1000.0 / 60.0)
             k = (dt.weekday(), dt.hour)
             sums[k] = sums.get(k, 0.0) + d / 1000.0
             cnts[k] = cnts.get(k, 0) + 1
@@ -1302,6 +1305,24 @@ def svg_day_profile(cur, yv, avg, ndays, avg_days, dark=False):
     return "".join(parts)
 
 
+def ev_base_map():
+    """Minuten-Timestamp (//60) -> Grundlast-kW-Basis der zugeordneten Session."""
+    con = db()
+    rows = con.execute(
+        "SELECT ts_start, ts_end, avg_kw, kwh, base_kw FROM ev_sessions WHERE status != 'rejected'").fetchall()
+    con.close()
+    m = {}
+    for a, b, avg, kwh, base in rows:
+        if base is None:  # Altdaten: Basis aus Brutto-/Nettodifferenz schaetzen
+            hrs = max(0.5, (b - a) / 3600.0)
+            base = max(0.0, (avg or 0.0) - (kwh or 0.0) / hrs)
+        mk = int(a // 60)
+        while mk <= int(b // 60):
+            m[mk] = base
+            mk += 1
+    return m
+
+
 def svg_chart(period, labels, values, year=None, prev_values=None, prev_year=None, dark=False, ev=None):
     """Serverseitig gerendertes Balkendiagramm (SVG, keine JS-Libs)."""
     th = theme(dark)
@@ -1763,7 +1784,7 @@ class Handler(BaseHTTPRequestHandler):
                 rows = con.execute(
                     "SELECT id, ts_start, ts_end, kwh, avg_kw, phases, status, kind, phase_idx FROM ev_sessions "
                     "WHERE ts_end >= ? AND NOT (status='rejected' AND kind IN ('heater','night')) "
-                    "AND NOT (status IN ('confirmed','rejected') AND judged_at IS NOT NULL AND judged_at < ?) "
+                    "AND NOT (status IN ('confirmed','rejected') AND (judged_at IS NULL OR judged_at < ?)) "
                     "ORDER BY ts_start DESC",
                     (time.time() - 14 * 86400, time.time() - 300)).fetchall()
                 con.close()
