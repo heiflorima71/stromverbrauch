@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.7")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.8")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -407,9 +407,9 @@ def detect_ev_sessions():
         # Klassifikation
         if net_kw >= 8.0 and r["phases"] >= 2 and jump >= 1.5:
             kind = "ev"
-        elif net_kw >= 3.2 and r["phases"] == 1 and r["maxa"] >= 14 and jump >= 1.5:
+        elif net_kw >= 3.2 and r["phases"] == 1 and r["maxa"] >= 15 and jump >= 1.5 and edges <= 3:
             kind = "ev"
-        elif 2.2 <= net_kw < 3.2 and r["phases"] == 1 and r["maxa"] < 14 and night and tmin_d is not None and tmin_d <= 3.0:
+        elif net_kw >= 2.2 and r["phases"] == 1 and (r["maxa"] < 15 or edges >= 4) and night and tmin_d is not None and tmin_d <= 3.0:
             kind = "heater"
         else:
             kind = "unknown"
