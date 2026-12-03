@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.14")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.15")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -822,10 +822,10 @@ def heatmap_series(ym="all"):
         dt = datetime.fromtimestamp(ts)
         if dt.date() in dsel:
             base = evm.get(int(ts // 60))
-            if base:  # Ladezeit: Hausanteil = Verbrauch minus Ladeleistung ueber Grundlast
-                d = max(0.0, d - base * 1000.0 / 60.0)
+            if base:  # Ladezeit: Hausanteil ist die Grundlast selbst (nicht die Ladung)
+                d = min(d, base * 1000.0 / 60.0)
             k = (dt.weekday(), dt.hour)
-            sums[k] = sums.get(k, 0.0) + d / 1000.0
+            sums[k] = sums.get(k, 0.0) + d * 60.0 / 1000.0  # kWh je Stunde
             cnts[k] = cnts.get(k, 0) + 1
     counts = {}
     for d in days:
