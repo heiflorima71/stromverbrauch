@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.22")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.23")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -1102,8 +1102,6 @@ def svg_weather(series, dark=False, ev=None):
             out.append(sum(w) / len(w) if len(w) == 3 and all(x is not None for x in w) else None)
         return out
     ma3 = c3(house_v)
-    t_v = [t for _, _, t, _ in series]
-    ma3t = c3(t_v)
     for i, (ymd, kwh, tmean, tmin_d) in enumerate(series):
         cx = ml + i * bw + bw / 2
         if kwh:
@@ -1120,14 +1118,11 @@ def svg_weather(series, dark=False, ev=None):
         if i % max(1, n // 12) == 0:
             parts.append(f'<text x="{cx:.1f}" y="{mt + ph + 16}" text-anchor="middle" fill="{th["txt"]}" font-size="9" transform="rotate(30 {cx:.1f} {mt + ph + 16})">{ymd[8:10]}.{ymd[5:7]}.</text>')
     if len(pts) > 1:
-        parts.append(f'<polyline points="{" ".join(pts)}" fill="none" stroke="#e8820c" stroke-width="1.4" opacity="0.75"/>')
-    tpts = [f"{ml + i * bw + bw / 2:.1f},{Yt(v):.1f}" for i, v in enumerate(ma3t) if v is not None]
-    if len(tpts) > 1:
-        parts.append(f'<polyline points="{" ".join(tpts)}" fill="none" stroke="#e8820c" stroke-width="2.6" stroke-dasharray="6 4"/>')
+        parts.append(f'<polyline points="{" ".join(pts)}" fill="none" stroke="#e8820c" stroke-width="2.5"/>')
     mpts = [f"{ml + i * bw + bw / 2:.1f},{Yk(v):.1f}" for i, v in enumerate(ma3) if v is not None]
     if len(mpts) > 1:
         parts.append(f'<polyline points="{" ".join(mpts)}" fill="none" stroke="{th["ma3"]}" stroke-width="2.2"/>')
-    parts.append(f'<text x="{ml + pw / 2:.0f}" y="{H - 6}" text-anchor="middle" fill="{th["sub"]}">{n} Tage Temperatur · {ndays_kwh} Tage mit Verbrauchsbalken · grün/gestrichelt-orange: 3-Tage-Mittel (zentriert) von Hausverbrauch bzw. Temperatur · Heizgradtage (18-°C-Basis): {de(hdd, 0)} · Quelle: Open-Meteo</text>')
+    parts.append(f'<text x="{ml + pw / 2:.0f}" y="{H - 6}" text-anchor="middle" fill="{th["sub"]}">{n} Tage Temperatur · {ndays_kwh} Tage mit Verbrauchsbalken · grüne Linie: Hausverbrauch 3-Tage-Mittel (zentriert) · Heizgradtage (18-°C-Basis): {de(hdd, 0)} · Quelle: Open-Meteo</text>')
     parts.append("</svg>")
     return "".join(parts)
 
@@ -1520,7 +1515,8 @@ PAGE = """<!doctype html>
   <div class="status" id="status"></div>
  </div>
  <div class="panel" id="evpanel" style="display:none;margin-top:16px">
-  <b>E-Auto-Ladevorgänge</b> <span class="status">Automatik: flache Leistung ≥ 3,2 kW über ≥ 30 min mit ≥ 14 A Phasenstrom · Gewächshausheizung (2,8 kW) liegt bewusst darunter</span>
+  <div id="evhead" style="cursor:pointer;user-select:none"><b id="evtitle">E-Auto-Ladevorgänge</b> <span id="evarrow">▾</span> <span class="status">Automatik: flache Leistung ≥ 3,4 kW über ≥ 30 min mit ≥ 14 A Phasenstrom · Heizung/Nachtlast wird automatisch aussortiert · Kopf anklicken zum Ein-/Ausklappen</span></div>
+  <div id="evbody">
   <div class="status" id="evlegend"></div>
   <div class="status" id="evstats"></div>
   <div class="evbulk">
@@ -1530,6 +1526,7 @@ PAGE = """<!doctype html>
    <button class="evbtn" data-act="reset_all">↺ Zurücksetzen</button>
   </div>
   <table class="ev" id="evtab"></table>
+  </div>
  </div>
  <div class="panel" style="margin-top:16px">
   <b>Netzqualität</b>
@@ -1657,12 +1654,28 @@ function initYears(){
   });
 }
 initYears(); initHm(); applyTheme(); loadEv(); loadEvStats();
+function toggleEv(){
+  var open=localStorage.getItem('ev-collapsed')==='1';
+  localStorage.setItem('ev-collapsed',open?'0':'1');
+  applyEvCollapse();
+}
+function applyEvCollapse(){
+  var c=localStorage.getItem('ev-collapsed')==='1';
+  document.getElementById('evbody').style.display=c?'none':'block';
+  document.getElementById('evarrow').textContent=c?'▸':'▾';
+}
+document.getElementById('evhead').addEventListener('click',toggleEv);
 function loadEv(){
   var all=document.getElementById('evshowall')&&document.getElementById('evshowall').checked;
   fetch('/api/ev'+(all?'?all=1':'')).then(r=>r.json()).then(rows=>{
     var p=document.getElementById('evpanel');
+    var offen=rows.filter(function(e){return e.status==='auto';}).length;
+    if(!rows.length&&!all){p.style.display='none';return;}
     p.style.display='block';
-    if(!rows.length){document.getElementById('evtab').innerHTML='<tr><td>Keine offenen Ladevorgaenge.</td></tr>';return;}
+    document.getElementById('evtitle').textContent = offen>0?('E-Auto-Ladevorgänge: '+offen+' zu bewerten'):'E-Auto-Ladevorgänge';
+    if(offen>0)localStorage.setItem('ev-collapsed','0');
+    applyEvCollapse();
+    if(!rows.length){document.getElementById('evtab').innerHTML='<tr><td>Keine offenen Ladevorgaenge – alles bewertet.</td></tr>';return;}
     var evs=rows.filter(function(e){return e.kind==='ev';});
     var pc={}; evs.forEach(function(e){if(e.phase&&e.phase!=='?')pc[e.phase]=(pc[e.phase]||0)+1;});
     var wbx=Object.keys(pc).sort(function(a,b){return pc[b]-pc[a];})[0]||'?';
