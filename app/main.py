@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.20")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.21")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -707,10 +707,10 @@ def theme(dark):
     if dark:
         return {"bg": "#16181d", "grid": "#2a2d34", "txt": "#a8adb8", "title": "#e8eaf0",
                 "sub": "#7d828c", "bar": "#5aa2f0", "bar2": "#4a4f58", "val": "#c8ccd4",
-                "empty": "#3a3f47", "c0": (166, 44, 38), "c1": (246, 214, 106), "ev": "#a86bd0"}
+                "empty": "#3a3f47", "c0": (166, 44, 38), "c1": (246, 214, 106), "ev": "#a86bd0", "ma3": "#4ecdc4"}
     return {"bg": "#ffffff", "grid": "#e6e6e6", "txt": "#666666", "title": "#222222",
             "sub": "#888888", "bar": "#2f7ed8", "bar2": "#c8ccd2", "val": "#333333",
-            "empty": "#cfcfcf", "c0": (217, 57, 47), "c1": (252, 222, 90), "ev": "#8e44ad"}
+            "empty": "#cfcfcf", "c0": (217, 57, 47), "c1": (252, 222, 90), "ev": "#8e44ad", "ma3": "#0e8f86"}
 
 
 # ---------------- Leistung (Lastgang) & Heatmap ----------------
@@ -1090,6 +1090,15 @@ def svg_weather(series, dark=False, ev=None):
     pts = []
     hdd = 0.0
     ndays_kwh = 0
+    # Hausverbrauch (kWh - E-Auto) als zentriertes 3-Tage-Mittel fuer die Trendkurve
+    house_v = []
+    for i, (ymd, kwh, tmean, tmin_d) in enumerate(series):
+        e = (ev[i] if ev and i < len(ev) and ev[i] else 0.0)
+        house_v.append(max(0.0, kwh - e) if kwh is not None else None)
+    ma3 = []
+    for i in range(len(house_v)):
+        w = house_v[max(0, i - 1):i + 2]
+        ma3.append(sum(w) / len(w) if len(w) == 3 and all(x is not None for x in w) else None)
     for i, (ymd, kwh, tmean, tmin_d) in enumerate(series):
         cx = ml + i * bw + bw / 2
         if kwh:
@@ -1107,7 +1116,10 @@ def svg_weather(series, dark=False, ev=None):
             parts.append(f'<text x="{cx:.1f}" y="{mt + ph + 16}" text-anchor="middle" fill="{th["txt"]}" font-size="9" transform="rotate(30 {cx:.1f} {mt + ph + 16})">{ymd[8:10]}.{ymd[5:7]}.</text>')
     if len(pts) > 1:
         parts.append(f'<polyline points="{" ".join(pts)}" fill="none" stroke="#e8820c" stroke-width="2.5"/>')
-    parts.append(f'<text x="{ml + pw / 2:.0f}" y="{H - 6}" text-anchor="middle" fill="{th["sub"]}">{n} Tage Temperatur · {ndays_kwh} Tage mit Verbrauchsbalken (Balken erst ab App-Start) · Heizgradtage (18-°C-Basis): {de(hdd, 0)} · Quelle: Open-Meteo</text>')
+    mpts = [f"{ml + i * bw + bw / 2:.1f},{Yk(v):.1f}" for i, v in enumerate(ma3) if v is not None]
+    if len(mpts) > 1:
+        parts.append(f'<polyline points="{" ".join(mpts)}" fill="none" stroke="{th["ma3"]}" stroke-width="2.2"/>')
+    parts.append(f'<text x="{ml + pw / 2:.0f}" y="{H - 6}" text-anchor="middle" fill="{th["sub"]}">{n} Tage Temperatur · {ndays_kwh} Tage mit Verbrauchsbalken · grüne Linie: Hausverbrauch 3-Tage-Mittel (zentriert) · Heizgradtage (18-°C-Basis): {de(hdd, 0)} · Quelle: Open-Meteo</text>')
     parts.append("</svg>")
     return "".join(parts)
 
