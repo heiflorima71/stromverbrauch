@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.12")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.13")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -187,7 +187,7 @@ def init_db():
         );
         """
     )
-    for col in ("kind TEXT DEFAULT 'unknown'", "jump_kw REAL DEFAULT 0", "phase_idx INTEGER DEFAULT 0"):
+    for col in ("kind TEXT DEFAULT 'unknown'", "jump_kw REAL DEFAULT 0", "phase_idx INTEGER DEFAULT 0", "judged_at REAL"):
         try:
             con.execute(f"ALTER TABLE ev_sessions ADD COLUMN {col}")
         except sqlite3.OperationalError:
@@ -1694,9 +1694,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 con = db()
                 if data.get("all"):
-                    con.execute("UPDATE ev_sessions SET status=? WHERE status='auto' AND kind NOT IN ('heater','night')", (st,))
+                    con.execute("UPDATE ev_sessions SET status=?, judged_at=? WHERE status='auto' AND kind NOT IN ('heater','night')", (st, time.time()))
                 else:
-                    con.execute("UPDATE ev_sessions SET status=? WHERE id=?", (st, sid))
+                    con.execute("UPDATE ev_sessions SET status=?, judged_at=? WHERE id=?", (st, time.time(), sid))
                 con.commit()
                 con.close()
                 self._send(200, "application/json", '{"ok":true}')
@@ -1763,8 +1763,9 @@ class Handler(BaseHTTPRequestHandler):
                 rows = con.execute(
                     "SELECT id, ts_start, ts_end, kwh, avg_kw, phases, status, kind, phase_idx FROM ev_sessions "
                     "WHERE ts_end >= ? AND NOT (status='rejected' AND kind IN ('heater','night')) "
-                    "AND NOT (status IN ('confirmed','rejected') AND ts_end < ?) ORDER BY ts_start DESC",
-                    (time.time() - 14 * 86400, time.time() - 3 * 86400)).fetchall()
+                    "AND NOT (status IN ('confirmed','rejected') AND judged_at IS NOT NULL AND judged_at < ?) "
+                    "ORDER BY ts_start DESC",
+                    (time.time() - 14 * 86400, time.time() - 300)).fetchall()
                 con.close()
                 self._send(200, "application/json", json.dumps([
                     {"id": r[0],
