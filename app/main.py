@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.4")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.5")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -1380,6 +1380,7 @@ PAGE = """<!doctype html>
   <div class="evbulk">
    <button class="evbtn ok" data-act="confirm_all">✓ Alle bestätigen</button>
    <button class="evbtn bad" data-act="reject_all">✗ Alle verwerfen</button>
+   <button class="evbtn" data-act="reset_all">↺ Zurücksetzen</button>
   </div>
   <table class="ev" id="evtab"></table>
  </div>
@@ -1536,6 +1537,7 @@ document.querySelector('.evbulk').addEventListener('click',function(ev){
   if(t.dataset&&t.dataset.act){evBulk(t.dataset.act);}
 });
 function evBulk(action){
+  if(action==='reset_all'&&!confirm('Alle Sessions und Status zurücksetzen? Die Liste wird neu aufgebaut (alles "offen").'))return;
   fetch('/ev',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({all:true,action:action})})
    .then(function(){loadEv();load();});
 }
@@ -1568,6 +1570,14 @@ class Handler(BaseHTTPRequestHandler):
                 ln = int(self.headers.get("Content-Length", 0))
                 data = json.loads(self.rfile.read(ln) or b"{}")
                 sid, act = int(data.get("id", 0)), data.get("action", "")
+                if act == "reset_all":
+                    con = db()
+                    con.execute("DELETE FROM ev_sessions")
+                    con.commit()
+                    con.close()
+                    set_meta("ev_detect_at", "0")
+                    self._send(200, "application/json", '{"ok":true}')
+                    return
                 st = {"confirm": "confirmed", "reject": "rejected",
                       "confirm_all": "confirmed", "reject_all": "rejected"}.get(act)
                 if not st:
