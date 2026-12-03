@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.21")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.22")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -1095,10 +1095,15 @@ def svg_weather(series, dark=False, ev=None):
     for i, (ymd, kwh, tmean, tmin_d) in enumerate(series):
         e = (ev[i] if ev and i < len(ev) and ev[i] else 0.0)
         house_v.append(max(0.0, kwh - e) if kwh is not None else None)
-    ma3 = []
-    for i in range(len(house_v)):
-        w = house_v[max(0, i - 1):i + 2]
-        ma3.append(sum(w) / len(w) if len(w) == 3 and all(x is not None for x in w) else None)
+    def c3(vals):
+        out = []
+        for i in range(len(vals)):
+            w = vals[max(0, i - 1):i + 2]
+            out.append(sum(w) / len(w) if len(w) == 3 and all(x is not None for x in w) else None)
+        return out
+    ma3 = c3(house_v)
+    t_v = [t for _, _, t, _ in series]
+    ma3t = c3(t_v)
     for i, (ymd, kwh, tmean, tmin_d) in enumerate(series):
         cx = ml + i * bw + bw / 2
         if kwh:
@@ -1115,11 +1120,14 @@ def svg_weather(series, dark=False, ev=None):
         if i % max(1, n // 12) == 0:
             parts.append(f'<text x="{cx:.1f}" y="{mt + ph + 16}" text-anchor="middle" fill="{th["txt"]}" font-size="9" transform="rotate(30 {cx:.1f} {mt + ph + 16})">{ymd[8:10]}.{ymd[5:7]}.</text>')
     if len(pts) > 1:
-        parts.append(f'<polyline points="{" ".join(pts)}" fill="none" stroke="#e8820c" stroke-width="2.5"/>')
+        parts.append(f'<polyline points="{" ".join(pts)}" fill="none" stroke="#e8820c" stroke-width="1.4" opacity="0.75"/>')
+    tpts = [f"{ml + i * bw + bw / 2:.1f},{Yt(v):.1f}" for i, v in enumerate(ma3t) if v is not None]
+    if len(tpts) > 1:
+        parts.append(f'<polyline points="{" ".join(tpts)}" fill="none" stroke="#e8820c" stroke-width="2.6" stroke-dasharray="6 4"/>')
     mpts = [f"{ml + i * bw + bw / 2:.1f},{Yk(v):.1f}" for i, v in enumerate(ma3) if v is not None]
     if len(mpts) > 1:
         parts.append(f'<polyline points="{" ".join(mpts)}" fill="none" stroke="{th["ma3"]}" stroke-width="2.2"/>')
-    parts.append(f'<text x="{ml + pw / 2:.0f}" y="{H - 6}" text-anchor="middle" fill="{th["sub"]}">{n} Tage Temperatur · {ndays_kwh} Tage mit Verbrauchsbalken · grüne Linie: Hausverbrauch 3-Tage-Mittel (zentriert) · Heizgradtage (18-°C-Basis): {de(hdd, 0)} · Quelle: Open-Meteo</text>')
+    parts.append(f'<text x="{ml + pw / 2:.0f}" y="{H - 6}" text-anchor="middle" fill="{th["sub"]}">{n} Tage Temperatur · {ndays_kwh} Tage mit Verbrauchsbalken · grün/gestrichelt-orange: 3-Tage-Mittel (zentriert) von Hausverbrauch bzw. Temperatur · Heizgradtage (18-°C-Basis): {de(hdd, 0)} · Quelle: Open-Meteo</text>')
     parts.append("</svg>")
     return "".join(parts)
 
