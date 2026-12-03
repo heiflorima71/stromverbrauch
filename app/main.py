@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.0")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.1")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -1468,7 +1468,7 @@ function loadEv(){
     document.getElementById('evtab').innerHTML='<tr><th>Start</th><th>Ende</th><th>kWh</th><th>Ø kW</th><th>Phasen</th><th>Status</th><th></th></tr>'+
       rows.map(function(e){
         var st=e.status==='confirmed'?'<span class="ok">bestätigt</span>':(e.status==='rejected'?'verworfen':'<span class="bad">offen</span>');
-        var btn=e.status==='auto'?'<button onclick="evAct('+e.id+',\'confirm\')">✓</button> <button onclick="evAct('+e.id+',\'reject\')">✗</button>':'';
+        var btn=e.status==='auto'?'<button data-id="'+e.id+'" data-act="confirm">✓</button> <button data-id="'+e.id+'" data-act="reject">✗</button>':'';
         return '<tr><td>'+e.start+'</td><td>'+e.end+'</td><td>'+fmtDe2(e.kwh)+'</td><td>'+fmtDe2(e.kw)+'</td><td>'+e.phases+'</td><td>'+st+'</td><td>'+btn+'</td></tr>';
       }).join('');
   });
@@ -1477,6 +1477,10 @@ function evAct(id,action){
   fetch('/ev',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id,action:action})})
    .then(function(){loadEv();load();});
 }
+document.getElementById('evtab').addEventListener('click',function(ev){
+  var t=ev.target;
+  if(t.dataset&&t.dataset.act){evAct(parseInt(t.dataset.id,10),t.dataset.act);}
+});
 document.getElementById('theme').value=themePref();
 load(); loadQuality();
 var mmdark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)');
