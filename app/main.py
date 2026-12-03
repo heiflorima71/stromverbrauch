@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.17")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.20")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -417,6 +417,18 @@ def detect_ev_sessions():
         runs.append(cur)
     keep = []
     for r in runs:
+        # Kern: Minuten >= 70% des gelaetteten Spitzenniveaus (trennt Ladeblock
+        # von angehaengtem Heizungs-/Abendlast-Schwanz)
+        ps = r["ps"]
+        sm = [sum(ps[max(0, i - 5):i + 6]) / len(ps[max(0, i - 5):i + 6]) for i in range(len(ps))]
+        core = [i for i, x in enumerate(ps) if x >= 0.7 * max(sm)]
+        if core:
+            a, b = core[0], core[-1]
+            if b - a + 1 >= EV_MIN_MIN and (a > 0 or b < len(ps) - 1):
+                r["ts_start"] = r["ts_start"] + a * 60
+                r["ts_end"] = r["ts_start"] + (b - a) * 60
+                r["ps"] = ps[a:b + 1]
+                r["a"] = [x[a:b + 1] for x in r["a"]]
         mins = (r["ts_end"] - r["ts_start"]) / 60 + 1
         if mins < EV_MIN_MIN:
             continue
@@ -425,6 +437,9 @@ def detect_ev_sessions():
         if m <= 0 or sd / m > 0.25:
             continue
         r["avg_kw"] = m / 1000.0
+        amps = [max(x) for x in r["a"]]
+        r["maxa"] = max(amps)
+        r["phases"] = sum(1 for x in amps if x >= EV_MIN_A)
         keep.append(r)
     # Grundlast-Basis je betroffenem Tag (Median der Minutenleistung):
     # E-Auto-kWh = Leistung UEBER der Grundlast, der Rest bleibt beim Haus.
@@ -441,7 +456,7 @@ def detect_ev_sessions():
     wxmin = {ymd: tmin for ymd, tmin in con.execute("SELECT ymd, tmin FROM weather").fetchall()}
     for r in keep:
         # Sprunghoehe: Median der ersten 5 Minuten gegen die 10 Minuten vorher
-        pre = [p for ts, p, *_ in rows if r["ts_start"] - 600 <= ts < r["ts_start"]]
+        pre = [p for ts, p, *_ in rows if r["ts_start"] - 2700 <= ts < r["ts_start"] - 900]
         jump = (sorted(r["ps"][:5])[len(r["ps"][:5]) // 2] - (sorted(pre)[len(pre) // 2] if pre else r.get("base_kw", 0) * 1000)) / 1000.0
         net_kw = r["avg_kw"] - r.get("base_kw", 0.0)
         start_dt = datetime.fromtimestamp(r["ts_start"])
@@ -456,7 +471,9 @@ def detect_ev_sessions():
             kind = "ev"
         elif net_kw >= 3.2 and r["phases"] == 1 and r["maxa"] >= 15 and jump >= 1.5 and edges <= 3:
             kind = "ev"
-        elif net_kw >= 2.2 and r["phases"] == 1 and (r["maxa"] < 15 or edges >= 4) and night and tmin_d is not None and tmin_d <= 3.0:
+        elif (net_kw >= 0.5 and r["phases"] == 1 and r["maxa"] <= 15.5
+              and tmin_d is not None and tmin_d <= 3.0
+              and (net_kw < 2.2 or night or edges >= 4)):
             kind = "heater"
         else:
             kind = "unknown"
