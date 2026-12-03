@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.6")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.7")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -185,7 +185,7 @@ def init_db():
         );
         """
     )
-    for col in ("kind TEXT DEFAULT 'unknown'", "jump_kw REAL DEFAULT 0"):
+    for col in ("kind TEXT DEFAULT 'unknown'", "jump_kw REAL DEFAULT 0", "phase_idx INTEGER DEFAULT 0"):
         try:
             con.execute(f"ALTER TABLE ev_sessions ADD COLUMN {col}")
         except sqlite3.OperationalError:
@@ -334,6 +334,13 @@ def monthly_backfill_loop():
 
 
 # ---------------- E-Auto: Lade-Session-Erkennung (aus quality: Leistung + Phasen) ----------------
+def _med(v):
+    """Median einer Werteliste."""
+    v = sorted(v)
+    n = len(v)
+    return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2.0
+
+
 def detect_ev_sessions():
     """Laeuft ueber die quality-Minuten: anhaltende, flache Leistung >= EV_MIN_KW
     mit hohen Phasenstroemen = Lade-Session. Nutzer-Status bleibt erhalten."""
@@ -353,12 +360,14 @@ def detect_ev_sessions():
                 cur["kwh"] += p / 60000.0
                 cur["maxa"] = max(cur["maxa"], max(amps))
                 cur["phases"] = max(cur["phases"], sum(1 for a in amps if a >= EV_MIN_A))
+                cur["a"][0].append(i1 or 0); cur["a"][1].append(i2 or 0); cur["a"][2].append(i3 or 0)
             else:
                 if cur:
                     runs.append(cur)
                 cur = {"ts_start": ts, "ts_end": ts, "ps": [p], "kwh": p / 60000.0,
                        "maxa": max(amps) if amps else 0.0,
-                       "phases": sum(1 for a in amps if a >= EV_MIN_A)}
+                       "phases": sum(1 for a in amps if a >= EV_MIN_A),
+                       "a": [[i1 or 0], [i2 or 0], [i3 or 0]]}
     if cur:
         runs.append(cur)
     keep = []
@@ -377,13 +386,9 @@ def detect_ev_sessions():
     day_ps = {}
     for ts, p, _i1, _i2, _i3 in rows:
         day_ps.setdefault(datetime.fromtimestamp(ts).strftime("%Y-%m-%d"), []).append(p)
-    def median(v):
-        v = sorted(v)
-        n = len(v)
-        return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2.0
     for r in keep:
         day = datetime.fromtimestamp(r["ts_start"]).strftime("%Y-%m-%d")
-        base = median(day_ps.get(day, [0.0]))
+        base = _med(day_ps.get(day, [0.0]))
         r["kwh"] = sum(max(0.0, x - base) for x in r["ps"]) / 60000.0
         r["base_kw"] = base / 1000.0
     old = {round(s[0]): s[1] for s in con.execute("SELECT ts_start, status FROM ev_sessions").fetchall()}
@@ -415,11 +420,45 @@ def detect_ev_sessions():
                 break
         if kind == "heater" and st == "auto":
             st = "rejected"   # Heizung ist Hauslast, kein Ladevorgang
-        con.execute("INSERT INTO ev_sessions(ts_start,ts_end,kwh,avg_kw,max_a,phases,status,kind,jump_kw) VALUES(?,?,?,?,?,?,?,?,?)",
+        meds = [_med(x) for x in r["a"]]
+        pidx = meds.index(max(meds)) + 1 if max(meds) >= 5 else 0
+        con.execute("INSERT INTO ev_sessions(ts_start,ts_end,kwh,avg_kw,max_a,phases,status,kind,jump_kw,phase_idx) VALUES(?,?,?,?,?,?,?,?,?,?)",
                     (r["ts_start"], r["ts_end"], round(r["kwh"], 2), round(r["avg_kw"], 2),
-                     round(r["maxa"], 1), r["phases"], st, kind, round(jump, 2)))
+                     round(r["maxa"], 1), r["phases"], st, kind, round(jump, 2), pidx))
+    # Pumpen-Phasen-Erkennung: flache 0,6-1,6 kW-Nachtlaeufe, Phase mit dem Strom
+    pump_counts = {}
+    runs2, cur2 = [], None
+    for ts, p, i1, i2, i3 in rows:
+        ok = p is not None and 600 <= p <= 1600
+        if ok:
+            if cur2 and ts - cur2["ts_end"] <= 10 * 60:
+                cur2["ts_end"] = ts; cur2["ps"].append(p)
+                cur2["a"][0].append(i1 or 0); cur2["a"][1].append(i2 or 0); cur2["a"][2].append(i3 or 0)
+            else:
+                if cur2:
+                    runs2.append(cur2)
+                cur2 = {"ts_start": ts, "ts_end": ts, "ps": [p],
+                        "a": [[i1 or 0], [i2 or 0], [i3 or 0]]}
+    if cur2:
+        runs2.append(cur2)
+    for r in runs2:
+        if (r["ts_end"] - r["ts_start"]) / 60 + 1 < 30:
+            continue
+        m = sum(r["ps"]) / len(r["ps"])
+        sd = (sum((x - m) ** 2 for x in r["ps"]) / len(r["ps"])) ** 0.5
+        if m <= 0 or sd / m > 0.25:
+            continue
+        st_dt = datetime.fromtimestamp(r["ts_start"])
+        if not (st_dt.hour >= 20 or st_dt.hour < 7):
+            continue
+        meds = [_med(x) for x in r["a"]]
+        pidx = meds.index(max(meds)) + 1
+        pump_counts[pidx] = pump_counts.get(pidx, 0) + 1
+    pump_top = max(pump_counts.items(), key=lambda kv: kv[1]) if pump_counts else None
     con.commit()
     con.close()
+    if pump_top:
+        set_meta("pump_phase", f"L{pump_top[0]}:{pump_top[1]}")
 
 
 def ev_day_map():
@@ -1377,6 +1416,7 @@ PAGE = """<!doctype html>
  </div>
  <div class="panel" id="evpanel" style="display:none;margin-top:16px">
   <b>E-Auto-Ladevorgänge</b> <span class="status">Automatik: flache Leistung ≥ 3,2 kW über ≥ 30 min mit ≥ 14 A Phasenstrom · Gewächshausheizung (2,8 kW) liegt bewusst darunter</span>
+  <div class="status" id="evlegend"></div>
   <div class="evbulk">
    <button class="evbtn ok" data-act="confirm_all">✓ Alle bestätigen</button>
    <button class="evbtn bad" data-act="reject_all">✗ Alle verwerfen</button>
@@ -1515,14 +1555,23 @@ function loadEv(){
     var p=document.getElementById('evpanel');
     if(!rows.length){p.style.display='none';return;}
     p.style.display='block';
-    document.getElementById('evtab').innerHTML='<tr><th>Start</th><th>Ende</th><th>kWh</th><th>Ø kW</th><th>Phasen</th><th>Art</th><th>Status</th><th></th></tr>'+
+    var evs=rows.filter(function(e){return e.kind==='ev';});
+    var pc={}; evs.forEach(function(e){if(e.phase&&e.phase!=='?')pc[e.phase]=(pc[e.phase]||0)+1;});
+    var wbx=Object.keys(pc).sort(function(a,b){return pc[b]-pc[a];})[0]||'?';
+    var pump=getMetaPump();
+    document.getElementById('evlegend').textContent='Wallbox-Kabel ≈ '+wbx+' · Pumpe ≈ '+pump;
+    document.getElementById('evtab').innerHTML='<tr><th>Start</th><th>Ende</th><th>kWh</th><th>Ø kW</th><th>Phase(n)</th><th>Art</th><th>Status</th><th></th></tr>'+
       rows.map(function(e){
         var st=e.status==='confirmed'?'<span class="ok">bestätigt</span>':(e.status==='rejected'?'verworfen':'<span class="bad">offen</span>');
         var kind=e.kind==='ev'?'E-Auto':(e.kind==='heater'?'Heizung':'?');
         var btn=e.status==='auto'?'<button data-id="'+e.id+'" data-act="confirm">✓</button> <button data-id="'+e.id+'" data-act="reject">✗</button>':'';
-        return '<tr><td>'+e.start+'</td><td>'+e.end+'</td><td>'+fmtDe2(e.kwh)+'</td><td>'+fmtDe2(e.kw)+'</td><td>'+e.phases+'</td><td>'+kind+'</td><td>'+st+'</td><td>'+btn+'</td></tr>';
+        return '<tr><td>'+e.start+'</td><td>'+e.end+'</td><td>'+fmtDe2(e.kwh)+'</td><td>'+fmtDe2(e.kw)+'</td><td>'+(e.phases>=2?e.phases+'ph':e.phase)+'</td><td>'+kind+'</td><td>'+st+'</td><td>'+btn+'</td></tr>';
       }).join('');
   });
+}
+function getMetaPump(){
+  fetch('/api/pumpphase').then(r=>r.json()).then(d=>{document.getElementById('evlegend').dataset.pump=d.pump;});
+  return document.getElementById('evlegend').dataset.pump||'?';
 }
 function evAct(id,action){
   fetch('/ev',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id,action:action})})
@@ -1638,10 +1687,13 @@ class Handler(BaseHTTPRequestHandler):
                                      cards.get("prev_values") if p == "month" else None,
                                      cards.get("prev_year") if p == "month" else None,
                                      dark, cards.get("ev_series")))
+            elif u.path == "/api/pumpphase":
+                raw = get_meta("pump_phase", "")
+                self._send(200, "application/json", json.dumps({"pump": raw.split(":")[0] if raw else "?"}))
             elif u.path == "/api/ev":
                 con = db()
                 rows = con.execute(
-                    "SELECT id, ts_start, ts_end, kwh, avg_kw, phases, status, kind FROM ev_sessions "
+                    "SELECT id, ts_start, ts_end, kwh, avg_kw, phases, status, kind, phase_idx FROM ev_sessions "
                     "WHERE ts_end >= ? AND NOT (status='rejected' AND kind='heater') ORDER BY ts_start DESC",
                     (time.time() - 14 * 86400,)).fetchall()
                 con.close()
@@ -1649,7 +1701,8 @@ class Handler(BaseHTTPRequestHandler):
                     {"id": r[0],
                      "start": datetime.fromtimestamp(r[1]).strftime("%d.%m. %H:%M"),
                      "end": datetime.fromtimestamp(r[2]).strftime("%H:%M"),
-                     "kwh": r[3], "kw": r[4], "phases": r[5], "status": r[6], "kind": r[7]} for r in rows]))
+                     "kwh": r[3], "kw": r[4], "phases": r[5], "status": r[6], "kind": r[7],
+                     "phase": (f"L{r[8]}" if r[8] else "?")} for r in rows]))
             elif u.path == "/api/heatmapmonths":
                 self._send(200, "application/json", json.dumps(heatmap_months()))
             elif u.path == "/api/years":
