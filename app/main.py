@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.3.15")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.16")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -1487,6 +1487,7 @@ PAGE = """<!doctype html>
   <div class="status" id="evlegend"></div>
   <div class="status" id="evstats"></div>
   <div class="evbulk">
+   <label style="margin-right:10px"><input type="checkbox" id="evshowall" onchange="loadEv()"> bewertete zeigen</label>
    <button class="evbtn ok" data-act="confirm_all">✓ Alle bestätigen</button>
    <button class="evbtn bad" data-act="reject_all">✗ Alle verwerfen</button>
    <button class="evbtn" data-act="reset_all">↺ Zurücksetzen</button>
@@ -1620,10 +1621,11 @@ function initYears(){
 }
 initYears(); initHm(); applyTheme(); loadEv(); loadEvStats();
 function loadEv(){
-  fetch('/api/ev').then(r=>r.json()).then(rows=>{
+  var all=document.getElementById('evshowall')&&document.getElementById('evshowall').checked;
+  fetch('/api/ev'+(all?'?all=1':'')).then(r=>r.json()).then(rows=>{
     var p=document.getElementById('evpanel');
-    if(!rows.length){p.style.display='none';return;}
     p.style.display='block';
+    if(!rows.length){document.getElementById('evtab').innerHTML='<tr><td>Keine offenen Ladevorgaenge.</td></tr>';return;}
     var evs=rows.filter(function(e){return e.kind==='ev';});
     var pc={}; evs.forEach(function(e){if(e.phase&&e.phase!=='?')pc[e.phase]=(pc[e.phase]||0)+1;});
     var wbx=Object.keys(pc).sort(function(a,b){return pc[b]-pc[a];})[0]||'?';
@@ -1633,7 +1635,7 @@ function loadEv(){
       rows.map(function(e){
         var st=e.status==='confirmed'?'<span class="ok">bestätigt</span>':(e.status==='rejected'?'verworfen':'<span class="bad">offen</span>');
         var kind=e.kind==='ev'?'E-Auto':(e.kind==='heater'?'Heizung':(e.kind==='night'?'Nachtlast':'?'));
-        var btn=e.status==='auto'?'<button data-id="'+e.id+'" data-act="confirm">✓</button> <button data-id="'+e.id+'" data-act="reject">✗</button>':'';
+        var btn=e.status==='auto'?'<button data-id="'+e.id+'" data-act="confirm">✓</button> <button data-id="'+e.id+'" data-act="reject">✗</button>':'<button data-id="'+e.id+'" data-act="reset" title="Bewertung aufheben">↺</button>';
         return '<tr><td>'+e.start+'</td><td>'+e.end+'</td><td>'+fmtDe2(e.kwh)+'</td><td>'+fmtDe2(e.kw)+'</td><td>'+(e.phases>=2?e.phases+'ph':e.phase)+'</td><td>'+kind+'</td><td>'+st+'</td><td>'+btn+'</td></tr>';
       }).join('');
   });
@@ -1700,6 +1702,13 @@ class Handler(BaseHTTPRequestHandler):
                 ln = int(self.headers.get("Content-Length", 0))
                 data = json.loads(self.rfile.read(ln) or b"{}")
                 sid, act = int(data.get("id", 0)), data.get("action", "")
+                if act == "reset" and sid:
+                    con = db()
+                    con.execute("UPDATE ev_sessions SET status='auto', judged_at=NULL WHERE id=?", (sid,))
+                    con.commit()
+                    con.close()
+                    self._send(200, "application/json", '{"ok":true}')
+                    return
                 if act == "reset_all":
                     con = db()
                     con.execute("DELETE FROM ev_sessions")
@@ -1781,12 +1790,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, "application/json", json.dumps({"pump": raw.split(":")[0] if raw else "?"}))
             elif u.path == "/api/ev":
                 con = db()
-                rows = con.execute(
-                    "SELECT id, ts_start, ts_end, kwh, avg_kw, phases, status, kind, phase_idx FROM ev_sessions "
-                    "WHERE ts_end >= ? AND NOT (status='rejected' AND kind IN ('heater','night')) "
-                    "AND NOT (status IN ('confirmed','rejected') AND (judged_at IS NULL OR judged_at < ?)) "
-                    "ORDER BY ts_start DESC",
-                    (time.time() - 14 * 86400, time.time() - 300)).fetchall()
+                show_all = "all=1" in (u.query or "")
+                q = ("SELECT id, ts_start, ts_end, kwh, avg_kw, phases, status, kind, phase_idx FROM ev_sessions "
+                     "WHERE ts_end >= ? AND NOT (status='rejected' AND kind IN ('heater','night'))")
+                args = [time.time() - 14 * 86400]
+                if not show_all:
+                    q += " AND NOT (status IN ('confirmed','rejected') AND (judged_at IS NULL OR judged_at < ?))"
+                    args.append(time.time() - 300)
+                rows = con.execute(q + " ORDER BY ts_start DESC", args).fetchall()
                 con.close()
                 self._send(200, "application/json", json.dumps([
                     {"id": r[0],
