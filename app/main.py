@@ -37,7 +37,7 @@ MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 MODBUS_UNIT = int(os.environ.get("MODBUS_UNIT", "1"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
-APP_VERSION = os.environ.get("APP_VERSION", "0.2.9")
+APP_VERSION = os.environ.get("APP_VERSION", "0.3.0")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "energy.db")
 DOUBLE_REG = int(os.environ.get("ENERGY_DOUBLE_REG", "6012"))   # double, 4 regs
@@ -55,6 +55,9 @@ NIGHT_POWER_LIMIT_W = float(os.environ.get("NIGHT_POWER_LIMIT_W", "0"))  # 0 = a
 NIGHT_START_HOUR = int(os.environ.get("NIGHT_START_HOUR", "2"))
 NIGHT_END_HOUR = int(os.environ.get("NIGHT_END_HOUR", "5"))
 # Wettervergleich (Open-Meteo, nur ausgehender GET mit Koordinaten; 0/0 = deaktiviert)
+EV_MIN_KW = float(os.environ.get("EV_MIN_KW", "2.5"))
+EV_MIN_MIN = int(os.environ.get("EV_MIN_MIN", "30"))
+EV_MAX_GAP = int(os.environ.get("EV_MAX_GAP", "10"))
 WX_LAT = float(os.environ.get("WX_LAT", "0"))
 WX_LON = float(os.environ.get("WX_LON", "0"))
 
@@ -169,6 +172,11 @@ def init_db():
             extrem REAL, last_value REAL,
             closed INTEGER DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS ev_sessions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_start REAL, ts_end REAL, kwh REAL, avg_kw REAL,
+            max_a REAL, phases INTEGER, status TEXT DEFAULT 'auto'
+        );
         CREATE TABLE IF NOT EXISTS weather(
             ymd TEXT PRIMARY KEY,          -- 'YYYY-MM-DD'
             tmin REAL, tmean REAL, tmax REAL,
@@ -241,6 +249,12 @@ def collector_loop():
                     time.sleep(1.0)          # Gerat kurz verschnaufen lassen
                     q = read_quality()
                 con = db()
+                if time.time() - float(get_meta("ev_detect_at", "0")) > 900:
+                    try:
+                        detect_ev_sessions()
+                        set_meta("ev_detect_at", str(time.time()))
+                    except Exception as e:
+                        print(f"{datetime.now().isoformat(timespec='seconds')} ev-detect FEHLER: {type(e).__name__}: {e}", flush=True)
                 con.execute("INSERT INTO quality(ts,u1,u2,u3,i1,i2,i3,p,f,thd_u) VALUES(?,?,?,?,?,?,?,?,?,?)",
                             (now, q["u1"], q["u2"], q["u3"], q["i1"], q["i2"], q["i3"], q["p"], q["f"], q["thd_u"]))
                 con.commit()
@@ -311,6 +325,86 @@ def monthly_backfill_loop():
         except Exception as e:
             print(f"{datetime.now().isoformat(timespec='seconds')} monthly backfill FEHLER: {type(e).__name__}: {e}", flush=True)
         time.sleep(12 * 3600)
+
+
+# ---------------- E-Auto: Lade-Session-Erkennung (aus quality: Leistung + Phasen) ----------------
+def detect_ev_sessions():
+    """Laeuft ueber die quality-Minuten: anhaltende, flache Leistung >= EV_MIN_KW
+    mit hohen Phasenstroemen = Lade-Session. Nutzer-Status bleibt erhalten."""
+    now = time.time()
+    con = db()
+    rows = con.execute(
+        "SELECT ts, p, i1, i2, i3 FROM quality WHERE ts >= ? AND p IS NOT NULL ORDER BY ts",
+        (now - 45 * 86400,)).fetchall()
+    runs, cur = [], None
+    for ts, p, i1, i2, i3 in rows:
+        amps = [a for a in (i1, i2, i3) if a is not None]
+        hot = p >= EV_MIN_KW * 1000 and (max(amps) if amps else 0) >= 10
+        if hot:
+            if cur and ts - cur["ts_end"] <= EV_MAX_GAP * 60:
+                cur["ts_end"] = ts
+                cur["ps"].append(p)
+                cur["kwh"] += p / 60000.0
+                cur["maxa"] = max(cur["maxa"], max(amps))
+                cur["phases"] = max(cur["phases"], sum(1 for a in amps if a >= 10))
+            else:
+                if cur:
+                    runs.append(cur)
+                cur = {"ts_start": ts, "ts_end": ts, "ps": [p], "kwh": p / 60000.0,
+                       "maxa": max(amps) if amps else 0.0,
+                       "phases": sum(1 for a in amps if a >= 10)}
+    if cur:
+        runs.append(cur)
+    keep = []
+    for r in runs:
+        mins = (r["ts_end"] - r["ts_start"]) / 60 + 1
+        if mins < EV_MIN_MIN:
+            continue
+        m = sum(r["ps"]) / len(r["ps"])
+        sd = (sum((x - m) ** 2 for x in r["ps"]) / len(r["ps"])) ** 0.5
+        if m <= 0 or sd / m > 0.25:
+            continue
+        r["avg_kw"] = m / 1000.0
+        keep.append(r)
+    old = {round(s[0]): s[1] for s in con.execute("SELECT ts_start, status FROM ev_sessions").fetchall()}
+    con.execute("DELETE FROM ev_sessions")
+    for r in keep:
+        st = "auto"
+        for k, v in old.items():
+            if abs(k - r["ts_start"]) <= 90:
+                st = v
+                break
+        con.execute("INSERT INTO ev_sessions(ts_start,ts_end,kwh,avg_kw,max_a,phases,status) VALUES(?,?,?,?,?,?,?)",
+                    (r["ts_start"], r["ts_end"], round(r["kwh"], 2), round(r["avg_kw"], 2),
+                     round(r["maxa"], 1), r["phases"], st))
+    con.commit()
+    con.close()
+
+
+def ev_day_map():
+    """kWh je Tag aus bestaetigten/auto Sessions (Session beginnt am Tag)."""
+    con = db()
+    rows = con.execute("SELECT ts_start, kwh FROM ev_sessions WHERE status != 'rejected'").fetchall()
+    con.close()
+    m = {}
+    for ts, kwh in rows:
+        d = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+        m[d] = m.get(d, 0.0) + kwh
+    return m
+
+
+def ev_minute_set():
+    """Minuten-Timestamps (//60) aller Nicht-verworfenen Sessions."""
+    con = db()
+    rows = con.execute("SELECT ts_start, ts_end FROM ev_sessions WHERE status != 'rejected'").fetchall()
+    con.close()
+    s = set()
+    for a, b in rows:
+        m = int(a // 60)
+        while m <= int(b // 60):
+            s.add(m)
+            m += 1
+    return s
 
 
 # ---------------- Wettervergleich (nur empfangen: Open-Meteo Archiv-API) ----------------
@@ -469,10 +563,10 @@ def theme(dark):
     if dark:
         return {"bg": "#16181d", "grid": "#2a2d34", "txt": "#a8adb8", "title": "#e8eaf0",
                 "sub": "#7d828c", "bar": "#5aa2f0", "bar2": "#4a4f58", "val": "#c8ccd4",
-                "empty": "#3a3f47", "c0": (166, 44, 38), "c1": (246, 214, 106)}
+                "empty": "#3a3f47", "c0": (166, 44, 38), "c1": (246, 214, 106), "ev": "#a86bd0"}
     return {"bg": "#ffffff", "grid": "#e6e6e6", "txt": "#666666", "title": "#222222",
             "sub": "#888888", "bar": "#2f7ed8", "bar2": "#c8ccd2", "val": "#333333",
-            "empty": "#cfcfcf", "c0": (217, 57, 47), "c1": (252, 222, 90)}
+            "empty": "#cfcfcf", "c0": (217, 57, 47), "c1": (252, 222, 90), "ev": "#8e44ad"}
 
 
 # ---------------- Leistung (Lastgang) & Heatmap ----------------
@@ -503,10 +597,13 @@ def power_stats():
     rows7 = con.execute(
         "SELECT ts, p FROM quality WHERE ts >= ? AND p IS NOT NULL", (now - 7 * 86400,)).fetchall()
     con.close()
+    evm = ev_minute_set()
     grund, grund_when = None, None
     by_h = {}
     for ts, p in rows7:
         dt = datetime.fromtimestamp(ts)
+        if int(ts // 60) in evm:
+            continue
         if NIGHT_START_HOUR <= dt.hour < NIGHT_END_HOUR:
             by_h.setdefault((dt.strftime("%Y-%m-%d"), dt.hour), []).append(p)
     if by_h:
@@ -561,7 +658,7 @@ def svg_power(labels, vals, stats, dark=False):
     if stats.get("peak") is not None:
         note.append(f"Spitzenleistung: {de(stats['peak'], 2)} kW")
     if stats.get("grundlast") is not None:
-        note.append(f"Grundlast {NIGHT_START_HOUR:02d}–{NIGHT_END_HOUR:02d} h (7 T): {de(stats['grundlast'], 2)} kW"
+        note.append(f"Grundlast {NIGHT_START_HOUR:02d}–{NIGHT_END_HOUR:02d} h (7 T, ohne E-Auto): {de(stats['grundlast'], 2)} kW"
                     + (f" ({stats['grundlast_when']})" if stats.get("grundlast_when") else ""))
     parts.append(f'<text x="{ml + pw / 2:.0f}" y="{H - 6}" text-anchor="middle" fill="{th["sub"]}">{" · ".join(note)}</text>')
     parts.append("</svg>")
@@ -589,13 +686,14 @@ def heatmap_series(ym="all"):
     con = db()
     rows = con.execute("SELECT ts, delta_wh FROM readings WHERE delta_wh IS NOT NULL AND delta_wh >= 0").fetchall()
     con.close()
+    evm = ev_minute_set()
     sums, cnts = {}, {}
     by_day = _full_days_by_hour(rows)
     days = [d for d, hs in by_day.items() if len(hs) >= 20 and (ym == "all" or d.strftime("%Y-%m") == ym)]
     dsel = set(days)
     for ts, d in rows:
         dt = datetime.fromtimestamp(ts)
-        if dt.date() in dsel:
+        if dt.date() in dsel and int(ts // 60) not in evm:
             k = (dt.weekday(), dt.hour)
             sums[k] = sums.get(k, 0.0) + d / 1000.0
             cnts[k] = cnts.get(k, 0) + 1
@@ -675,11 +773,12 @@ def tempcorr_series():
         dt = datetime.fromtimestamp(ts)
         by_day.setdefault(dt.date(), set()).add(dt.hour)
         sums[dt.date()] = sums.get(dt.date(), 0.0) + d / 1000.0
+    evm = ev_day_map()
     out = []
     for d, hs in sorted(by_day.items()):
         ymd = d.strftime("%Y-%m-%d")
         if len(hs) >= 20 and ymd in wx and wx[ymd][1] is not None:
-            out.append((ymd, round(sums[d], 2), wx[ymd][1], wx[ymd][0]))
+            out.append((ymd, round(sums[d], 2), wx[ymd][1], wx[ymd][0], round(evm.get(ymd, 0.0), 2)))
     return out
 
 
@@ -743,7 +842,7 @@ def svg_tempcorr(series, dark=False):
     parts.append(f'<text x="{ml + pw / 2:.0f}" y="{H - 14}" text-anchor="middle" fill="{th["sub"]}">Außentemperatur (°C)</text>')
     parts.append(f'<text x="16" y="{mt + ph / 2:.0f}" fill="{th["sub"]}" transform="rotate(-90 16 {mt + ph / 2:.0f})" text-anchor="middle">Tagesverbrauch (kWh)</text>')
     # Parabel-Fit an Mitteltemperatur, nur im beobachteten Bereich
-    fit = _quadfit([(p[0], p[2], p[1]) for p in series]) if n >= 5 else None
+    fit = _quadfit([(p[0], p[2], max(0.0, p[1] - p[4])) for p in series]) if n >= 5 else None
     if fit:
         a, b, c = fit
         pts = []
@@ -760,12 +859,15 @@ def svg_tempcorr(series, dark=False):
                 vy = a * vx * vx + b * vx + c
                 parts.append(f'<circle cx="{X(vx):.1f}" cy="{Y(vy):.1f}" r="6" fill="none" stroke="#e8820c" stroke-width="2"/>')
                 parts.append(f'<text x="{X(vx) + 10:.1f}" y="{Y(vy) - 8:.1f}" fill="#e8820c" font-size="11">Minimum bei {de(vx, 1)} °C</text>')
-    # Punkte: Tiefsttemperatur hell, Mitteltemperatur dunkel
-    for ymd, kwh, tmean, tmin in series:
+    # Punkte: Haus (ohne E-Auto) · Tiefsttemperatur hell · E-Auto-Tage zusaetzlich lila (gesamt)
+    for ymd, kwh, tmean, tmin, evk in series:
+        house = max(0.0, kwh - evk)
         if tmin is not None:
-            parts.append(f'<circle cx="{X(tmin):.1f}" cy="{Y(kwh):.1f}" r="3.5" fill="{th["bar2"]}" opacity="0.85"/>')
-        parts.append(f'<circle cx="{X(tmean):.1f}" cy="{Y(kwh):.1f}" r="4.5" fill="{th["bar"]}"/>')
-    leg = f'● = Ø-Temperatur · ○ = Tiefsttemperatur · Kurve = Parabel-Fit (ab 5 Tagen)'
+            parts.append(f'<circle cx="{X(tmin):.1f}" cy="{Y(house):.1f}" r="3.5" fill="{th["bar2"]}" opacity="0.85"/>')
+        parts.append(f'<circle cx="{X(tmean):.1f}" cy="{Y(house):.1f}" r="4.5" fill="{th["bar"]}"/>')
+        if evk > 0:
+            parts.append(f'<circle cx="{X(tmean):.1f}" cy="{Y(kwh):.1f}" r="5.5" fill="{th["ev"]}" opacity="0.9"/>')
+    leg = f'● = Haus (Ø-Temp) · ○ = Haus (Tiefsttemp) · lila = inkl. E-Auto · Kurve = Fit Haus (ab 5 Tagen)'
     if fit:
         a, b, c = fit
         def term(v, suf, dec):
@@ -794,7 +896,7 @@ def weather_series(days=90):
             for ymd, tmean, tmin in wx if ymd >= start]
 
 
-def svg_weather(series, dark=False):
+def svg_weather(series, dark=False, ev=None):
     """Balken = kWh/Tag, Linie = Tagesmittel-Temperatur (°C, rechte Achse)."""
     th = theme(dark)
     W, H = 920, 360
@@ -846,7 +948,11 @@ def svg_weather(series, dark=False):
         if kwh:
             ndays_kwh += 1
             x = cx - bar_w / 2
-            parts.append(f'<rect x="{x:.1f}" y="{Yk(kwh):.1f}" width="{bar_w:.1f}" height="{mt + ph - Yk(kwh):.1f}" rx="2" fill="{th["bar"]}"/>')
+            e = (ev[i] if ev and i < len(ev) and ev[i] else 0.0)
+            house = max(0.0, kwh - e)
+            parts.append(f'<rect x="{x:.1f}" y="{Yk(house):.1f}" width="{bar_w:.1f}" height="{mt + ph - Yk(house):.1f}" rx="2" fill="{th["bar"]}"/>')
+            if e > 0:
+                parts.append(f'<rect x="{x:.1f}" y="{Yk(kwh):.1f}" width="{bar_w:.1f}" height="{Yk(house) - Yk(kwh):.1f}" rx="2" fill="{th["ev"]}"/>')
         if tmean is not None:
             pts.append(f"{cx:.1f},{Yt(tmean):.1f}")
             hdd += max(0.0, 18.0 - tmean)
@@ -880,6 +986,7 @@ def period_series(period, year=None):
 
     now = datetime.now()
     cur_ym = now.strftime("%Y-%m")
+    evm = ev_day_map()
     live_month, live_day, live_week = {}, {}, {}
     for ts, delta in rows:
         dt = datetime.fromtimestamp(ts)  # lokale Zeit gemaess TZ
@@ -891,14 +998,28 @@ def period_series(period, year=None):
         k_w = f"{iso[0]}-W{iso[1]:02d}"
         live_week[k_w] = live_week.get(k_w, 0.0) + delta / 1000.0
 
+    ev_day = {k: round(v, 2) for k, v in evm.items()}
+    ev_month, ev_week, ev_year = {}, {}, {}
+    for d, v in evm.items():
+        ev_month[d[:7]] = ev_month.get(d[:7], 0.0) + v
+        ev_year[d[:4]] = ev_year.get(d[:4], 0.0) + v
+        try:
+            iso = datetime.strptime(d, "%Y-%m-%d").isocalendar()
+            k_w = f"{iso[0]}-W{iso[1]:02d}"
+            ev_week[k_w] = ev_week.get(k_w, 0.0) + v
+        except ValueError:
+            pass
+    ev_series = None
     if period == "day":
         keys = sorted(live_day.keys())[-14:]
         labels = [k[8:10] + "." + k[5:7] + "." for k in keys]
         values = [round(live_day[k], 2) for k in keys]
+        ev_series = [ev_day.get(k, 0.0) for k in keys]
     elif period == "week":
         keys = sorted(live_week.keys())[-12:]
         labels = [k.replace("-", "/") for k in keys]
         values = [round(live_week[k], 2) for k in keys]
+        ev_series = [round(ev_week.get(k, 0.0), 2) for k in keys]
     elif period == "month":
         yy = int(year) if year else now.year
         mn = ["Jan", "Feb", "Mar", "Apr", "Mai", "Jun",
@@ -910,6 +1031,9 @@ def period_series(period, year=None):
             if v > 0:
                 labels.append(mn[m - 1])
                 values.append(round(v, 2))
+        ev_series = [round(ev_month.get(f"{yy}-{m:02d}", 0.0), 2) for m in range(1, 13)]
+        ev_series = [ev_series[m - 1] for m in range(1, 13)
+                     if monthly.get(f"{yy}-{m:02d}", live_month.get(f"{yy}-{m:02d}", 0.0)) > 0]
     else:  # year
         merged = {}
         for ym, v in monthly.items():
@@ -920,6 +1044,7 @@ def period_series(period, year=None):
         keys = sorted(merged.keys())
         labels = keys
         values = [round(merged[k], 1) for k in keys]
+        ev_series = [round(ev_year.get(k, 0.0), 1) for k in keys]
 
     iso_now = now.isocalendar()
     year_card = sum(v for ym, v in monthly.items() if ym[:4] == str(now.year)) + \
@@ -930,6 +1055,14 @@ def period_series(period, year=None):
         "monat": round(monthly.get(cur_ym, live_month.get(cur_ym, 0.0)), 2),
         "jahr": round(year_card, 2),
     }
+    cards["ev_tag"] = round(evm.get(now.strftime("%Y-%m-%d"), 0.0), 2)
+    cards["ev_woche"] = round(ev_week.get(f"{iso_now[0]}-W{iso_now[1]:02d}", 0.0), 2)
+    cards["ev_monat"] = round(ev_month.get(cur_ym, 0.0), 2)
+    cards["ev_jahr"] = round(ev_year.get(str(now.year), 0.0), 2)
+    for key in ("tag", "woche", "monat", "jahr"):
+        cards["haus_" + key] = round(max(0.0, cards[key] - cards["ev_" + key]), 2)
+    if ev_series is not None and any(ev_series):
+        cards["ev_series"] = ev_series
     # Prognose (Hochrechnung laufendes Jahr)
     doy = now.timetuple().tm_yday
     if doy > 0 and year_card > 0:
@@ -1042,7 +1175,7 @@ def svg_day_profile(cur, yv, avg, ndays, avg_days, dark=False):
     return "".join(parts)
 
 
-def svg_chart(period, labels, values, year=None, prev_values=None, prev_year=None, dark=False):
+def svg_chart(period, labels, values, year=None, prev_values=None, prev_year=None, dark=False, ev=None):
     """Serverseitig gerendertes Balkendiagramm (SVG, keine JS-Libs)."""
     th = theme(dark)
     titles = {"day": "Stromverbrauch je Tag (kWh)", "week": "Stromverbrauch je Woche (kWh)",
@@ -1091,10 +1224,16 @@ def svg_chart(period, labels, values, year=None, prev_values=None, prev_year=Non
         for i, v in enumerate(values):
             cx = ml + i * bw + bw / 2
             x = cx - bar_w - 1 if paired else cx - bar_w / 2
-            hgt = (v / vmax) * ph
+            e = (ev[i] if ev and i < len(ev) and ev[i] else 0.0)
+            house = max(0.0, v - e)
+            hgt = (house / vmax) * ph
             y = mt + ph - hgt
             parts.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_w:.1f}" height="{hgt:.1f}" rx="3" fill="{th["bar"]}"/>')
-            parts.append(f'<text x="{x + bar_w / 2:.1f}" y="{y - 5:.1f}" text-anchor="middle" fill="{th["val"]}" font-size="10">{de(v, 2)}</text>')
+            if e > 0:
+                eh = (e / vmax) * ph
+                parts.append(f'<rect x="{x:.1f}" y="{y - eh:.1f}" width="{bar_w:.1f}" height="{eh:.1f}" rx="3" fill="{th["ev"]}"/>')
+            ytop = mt + ph - (v / vmax) * ph
+            parts.append(f'<text x="{x + bar_w / 2:.1f}" y="{ytop - 5:.1f}" text-anchor="middle" fill="{th["val"]}" font-size="10">{de(v, 2)}</text>')
             if paired:
                 pv = prev_values[i] if i < len(prev_values) else None
                 if pv:
@@ -1106,7 +1245,10 @@ def svg_chart(period, labels, values, year=None, prev_values=None, prev_year=Non
             skip = max(1, n // 14)
             if i % skip == 0:
                 parts.append(f'<text x="{cx:.1f}" y="{mt + ph + 16}" text-anchor="middle" fill="{th["txt"]}" font-size="10" transform="rotate(30 {cx:.1f} {mt + ph + 16})">{html.escape(labels[i])}</text>')
-    parts.append(f'<text x="{ml + pw / 2:.0f}" y="{H - 6}" text-anchor="middle" fill="{th["sub"]}">kWh in lokaler Zeitzone</text>')
+    if ev and any(ev):
+        parts.append(f'<rect x="{W - 150}" y="14" width="10" height="10" fill="{th["ev"]}"/>'
+                     f'<text x="{W - 136}" y="23" fill="{th["txt"]}">E-Auto</text>')
+    parts.append(f'<text x="{ml + pw / 2:.0f}" y="{H - 6}" text-anchor="middle" fill="{th["sub"]}">kWh in lokaler Zeitzone · lila Anteil = E-Auto (erkannt/bestaetigt)</text>')
     parts.append("</svg>")
     return "".join(parts)
 
@@ -1130,6 +1272,7 @@ PAGE = """<!doctype html>
  .card{background:var(--card);border-radius:10px;padding:14px 16px;box-shadow:var(--sh)}
  .card .v{font-size:22px;font-weight:700}
  .card .eu{font-size:12px;color:var(--eu);margin-top:2px}
+ .card .evsub{font-size:12px;color:#8e44ad;margin-top:2px}
  .card .l{font-size:12px;color:var(--muted)}
  .panel{background:var(--card);border-radius:10px;padding:16px;box-shadow:var(--sh)}
  select{font-size:15px;padding:6px 10px;border-radius:8px;border:1px solid var(--sel-bd);background:var(--sel-bg);color:var(--sel-fg)}
@@ -1145,10 +1288,10 @@ PAGE = """<!doctype html>
  <h1>&#9889; Stromverbrauch</h1>
  <div class="sub">Janitza UMG 96-PQ-L &middot; Modbus TCP &middot; Datenpunkt alle 60&nbsp;s &middot; App-Version <b>__VERSION__</b></div>
  <div class="cards">
-  <div class="card"><div class="v" id="c-tag">–</div><div class="eu" id="c-tag-eu"></div><div class="l">Heute (kWh)</div></div>
-  <div class="card"><div class="v" id="c-woche">–</div><div class="eu" id="c-woche-eu"></div><div class="l">Diese Woche (kWh)</div></div>
-  <div class="card"><div class="v" id="c-monat">–</div><div class="eu" id="c-monat-eu"></div><div class="l">Dieser Monat (kWh)</div></div>
-  <div class="card"><div class="v" id="c-jahr">–</div><div class="eu" id="c-jahr-eu"></div><div class="l">Dieses Jahr (kWh)</div></div>
+  <div class="card"><div class="v" id="c-tag">–</div><div class="eu" id="c-tag-eu"></div><div class="evsub" id="c-tag-ev" style="display:none"></div><div class="l">Heute (kWh)</div></div>
+  <div class="card"><div class="v" id="c-woche">–</div><div class="eu" id="c-woche-eu"></div><div class="evsub" id="c-woche-ev" style="display:none"></div><div class="l">Diese Woche (kWh)</div></div>
+  <div class="card"><div class="v" id="c-monat">–</div><div class="eu" id="c-monat-eu"></div><div class="evsub" id="c-monat-ev" style="display:none"></div><div class="l">Dieser Monat (kWh)</div></div>
+  <div class="card"><div class="v" id="c-jahr">–</div><div class="eu" id="c-jahr-eu"></div><div class="evsub" id="c-jahr-ev" style="display:none"></div><div class="l">Dieses Jahr (kWh)</div></div>
   <div class="card" id="c-prog" style="display:none"><div class="v" id="c-prognose">–</div><div class="eu" id="c-prog-eu"></div><div class="l" id="c-prog-l">Prognose (kWh)</div></div>
  </div>
  <div class="panel">
@@ -1186,6 +1329,10 @@ PAGE = """<!doctype html>
   </div>
   <img id="chart" alt="Balkendiagramm">
   <div class="status" id="status"></div>
+ </div>
+ <div class="panel" id="evpanel" style="display:none;margin-top:16px">
+  <b>E-Auto-Ladevorgänge</b> <span class="status">Automatik: flache Leistung ≥ 2,5 kW über ≥ 30 min mit hohen Phasenströmen · bitte kurz bestätigen ✓ oder verwerfen ✗</span>
+  <table class="ev" id="evtab"></table>
  </div>
  <div class="panel" style="margin-top:16px">
   <b>Netzqualität</b>
@@ -1272,6 +1419,8 @@ function load(){
     document.getElementById('c-jahr').textContent=(c.jahr!=null?fmtDe(c.jahr):'–');
     function eu(id,v){document.getElementById(id).textContent=(v!=null)?('≈ '+v.toLocaleString('de-DE',{minimumFractionDigits:2,maximumFractionDigits:2})+' €'):'';}
     eu('c-tag-eu',c.eur_tag); eu('c-woche-eu',c.eur_woche); eu('c-monat-eu',c.eur_monat); eu('c-jahr-eu',c.eur_jahr);
+    function evsub(id,ev,haus){var el=document.getElementById(id);if(ev&&ev>0){el.style.display='block';el.textContent='E-Auto '+fmtDe(ev)+' · Haus '+fmtDe(haus)+' kWh';}else{el.style.display='none';}}
+    evsub('c-tag-ev',c.ev_tag,c.haus_tag); evsub('c-woche-ev',c.ev_woche,c.haus_woche); evsub('c-monat-ev',c.ev_monat,c.haus_monat); evsub('c-jahr-ev',c.ev_jahr,c.haus_jahr);
     if(c.prognose!=null){
       document.getElementById('c-prog').style.display='block';
       document.getElementById('c-prognose').textContent=fmtDe(c.prognose);
@@ -1310,12 +1459,29 @@ function initYears(){
     if(ys.length) sel.value=ys[ys.length-1];
   });
 }
-initYears(); initHm(); applyTheme();
+initYears(); initHm(); applyTheme(); loadEv();
+function loadEv(){
+  fetch('/api/ev').then(r=>r.json()).then(rows=>{
+    var p=document.getElementById('evpanel');
+    if(!rows.length){p.style.display='none';return;}
+    p.style.display='block';
+    document.getElementById('evtab').innerHTML='<tr><th>Start</th><th>Ende</th><th>kWh</th><th>Ø kW</th><th>Phasen</th><th>Status</th><th></th></tr>'+
+      rows.map(function(e){
+        var st=e.status==='confirmed'?'<span class="ok">bestätigt</span>':(e.status==='rejected'?'verworfen':'<span class="bad">offen</span>');
+        var btn=e.status==='auto'?'<button onclick="evAct('+e.id+',\'confirm\')">✓</button> <button onclick="evAct('+e.id+',\'reject\')">✗</button>':'';
+        return '<tr><td>'+e.start+'</td><td>'+e.end+'</td><td>'+fmtDe2(e.kwh)+'</td><td>'+fmtDe2(e.kw)+'</td><td>'+e.phases+'</td><td>'+st+'</td><td>'+btn+'</td></tr>';
+      }).join('');
+  });
+}
+function evAct(id,action){
+  fetch('/ev',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id,action:action})})
+   .then(function(){loadEv();load();});
+}
 document.getElementById('theme').value=themePref();
 load(); loadQuality();
 var mmdark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)');
 if(mmdark&&mmdark.addEventListener){mmdark.addEventListener('change',function(){if(themePref()==='auto')load();});}
-setInterval(()=>{load(); initYears(); initHm(); loadQuality();},60000);
+setInterval(()=>{load(); initYears(); initHm(); loadQuality(); loadEv();},60000);
 </script></body></html>"""
 
 
@@ -1332,6 +1498,27 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        if u.path == "/ev":
+            try:
+                ln = int(self.headers.get("Content-Length", 0))
+                data = json.loads(self.rfile.read(ln) or b"{}")
+                sid, act = int(data.get("id", 0)), data.get("action", "")
+                st = {"confirm": "confirmed", "reject": "rejected"}.get(act)
+                if not st:
+                    self._send(400, "application/json", '{"error":"bad action"}')
+                    return
+                con = db()
+                con.execute("UPDATE ev_sessions SET status=? WHERE id=?", (st, sid))
+                con.commit()
+                con.close()
+                self._send(200, "application/json", '{"ok":true}')
+            except Exception as e:
+                self._send(500, "application/json", json.dumps({"error": type(e).__name__}))
+        else:
+            self._send(404, "application/json", '{"error":"unknown"}')
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -1364,14 +1551,28 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(200, "image/svg+xml; charset=utf-8", svg_tempcorr(tempcorr_series(), dark))
                     return
                 if p == "weather":
-                    self._send(200, "image/svg+xml; charset=utf-8", svg_weather(weather_series(), dark))
+                    ws = weather_series()
+                    evm = ev_day_map()
+                    self._send(200, "image/svg+xml; charset=utf-8",
+                               svg_weather(ws, dark, [round(evm.get(d, 0.0), 2) for d, _, _, _ in ws]))
                     return
                 labels, values, cards = period_series(p, yr)
                 self._send(200, "image/svg+xml; charset=utf-8",
                            svg_chart(p, labels, values, yr,
                                      cards.get("prev_values") if p == "month" else None,
                                      cards.get("prev_year") if p == "month" else None,
-                                     dark))
+                                     dark, cards.get("ev_series")))
+            elif u.path == "/api/ev":
+                con = db()
+                rows = con.execute(
+                    "SELECT id, ts_start, ts_end, kwh, avg_kw, phases, status FROM ev_sessions "
+                    "WHERE ts_end >= ? ORDER BY ts_start DESC", (time.time() - 14 * 86400,)).fetchall()
+                con.close()
+                self._send(200, "application/json", json.dumps([
+                    {"id": r[0],
+                     "start": datetime.fromtimestamp(r[1]).strftime("%d.%m. %H:%M"),
+                     "end": datetime.fromtimestamp(r[2]).strftime("%H:%M"),
+                     "kwh": r[3], "kw": r[4], "phases": r[5], "status": r[6]} for r in rows]))
             elif u.path == "/api/heatmapmonths":
                 self._send(200, "application/json", json.dumps(heatmap_months()))
             elif u.path == "/api/years":
